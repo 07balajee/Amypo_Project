@@ -23,3 +23,6 @@ models/
 # editors
 .vscode/
 .idea/
+
+# personal scratch notes / step-by-step guides
+*.tmp.md

@@ -1,0 +1,83 @@
+{
+  "measured_at": "2026-09-28T04:47:54+00:00",
+  "idle_mb": {
+    "remote-tier": 2803,
+    "embedding": 498,
+    "reranker": 576,
+    "inference": 862
+  },
+  "inference": {
+    "short": {
+      "wall_ms": 3705,
+      "prompt_tokens": 43,
+      "gen_tokens": 119,
+      "pp_tps": 30.4,
+      "gen_tps": 31.2
+    },
+    "long": {
+      "wall_ms": 5517.5,
+      "prompt_tokens": 1234.0,
+      "gen_tokens": 25.0,
+      "pp_tps": 77.4,
+      "gen_tps": 26.5
+    },
+    "sample_answer": "The minimum attendance required to write the end-semester exam can vary depending on the specific institution or university. Generally, most universities require a certain percentage of attendance to ",
+    "concurrent_2": {
+      "wall_ms": 5030,
+      "aggregate_gen_tps": 47.3
+    }
+  },
+  "remote-tier": {
+    "short": {
+      "wall_ms": 4821,
+      "prompt_tokens": 49,
+      "gen_tokens": 83,
+      "pp_tps": 16.4,
+      "gen_tps": 15.9
+    },
+    "long": {
+      "wall_ms": 10349.0,
+      "prompt_tokens": 1190.0,
+      "gen_tokens": 27.0,
+      "pp_tps": 38.5,
+      "gen_tps": 13.0
+    },
+    "sample_answer": "I don't have the specific information about the minimum attendance required to write the end-semester exam. Attendance policies can vary significantly depending on the institution, course, and semeste"
+  },
+  "embedding": {
+    "dim": 1024,
+    "query_p50_ms": 45,
+    "query_p95_ms": 121,
+    "batch16_ms": 6705,
+    "per_chunk_ms": 419,
+    "tokenize_hello_with_special": [
+      "hello",
+      "<|endoftext|>"
+    ]
+  },
+  "reranker": {
+    "passages": 12,
+    "p50_ms": 13082,
+    "top3": [
+      {
+        "score": 0.179,
+        "passage": "How much is the tuition fee per semester? The tuition fee f"
+      },
+      {
+        "score": 0.009,
+        "passage": "What is the fee for the bus service? The college bus fee is"
+      },
+      {
+        "score": 0.007,
+        "passage": "Is the exam fee included in the tuition fee? No. The end-se"
+      }
+    ]
+  },
+  "peak_mb": {
+    "remote-tier": 2803,
+    "embedding": 714,
+    "reranker": 660,
+    "inference": 1104
+  },
+  "docker_total_mb": 7582
+}
