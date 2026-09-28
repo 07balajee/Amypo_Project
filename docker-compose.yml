@@ -10,10 +10,20 @@
 # .env). To use a MySQL server installed on the host instead, remove `mysql` from COMPOSE_PROFILES
 # and set DB_HOST=host.docker.internal (plus DB_USER / DB_PASSWORD) in .env.
 #
-# `inference` / `remote-tier` are M0/M1 placeholders (scripts/inference_stub_server.py) standing in
-# for the real llama.cpp + baked-GGUF-weights containers that M2 introduces. Until then the router
-# and qa services default to GATEWAY__USE_MOCK=true and don't depend on these being healthy.
+# Model servers: four llama.cpp containers built from docker/llama.Dockerfile, each with one GGUF
+# baked in at build time (first build downloads ~4.4 GB; runtime needs no network). Thread counts
+# split the CPU between them and can be overridden from .env (see docs/footprint.md for the numbers):
+#   inference    local tier   Qwen2.5-1.5B-Instruct Q4_K_M   :8081   2 slots x 4096 ctx
+#   remote-tier  "cloud_api"  Llama-3.2-3B-Instruct Q4_K_M   :8082   1 slot  x 4096 ctx (ADR-1)
+#   embedding    embeddings   Qwen3-Embedding-0.6B Q8_0      :8083   used by router + qa
+#   reranker     reranking    Qwen3-Reranker-0.6B Q8_0       :8084   qa only
+# The services don't wait on the model servers: the router reports them in /health and routes
+# around a tier that is down (that's the router's job), so startup never blocks on a model.
 name: amypo-platform
+
+x-llama: &llama
+  restart: on-failure
+  networks: [amypo]
 
 x-db-env: &db-env
   DB__BACKEND: mysql
@@ -50,37 +60,84 @@ services:
     networks: [amypo]
 
   inference:
+    <<: *llama
     build:
       context: .
-      dockerfile: docker/inference_stub.Dockerfile
-    environment:
-      TIER_NAME: local
-      PORT: "8081"
-    ports:
-      - "8081:8081"
+      dockerfile: docker/llama.Dockerfile
+      args:
+        MODEL_REPO: Qwen/Qwen2.5-1.5B-Instruct-GGUF
+        MODEL_REVISION: 91cad51170dc346986eccefdc2dd33a9da36ead9
+        MODEL_FILE: qwen2.5-1.5b-instruct-q4_k_m.gguf
+        MODEL_SHA256: 6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e
+    image: amypo/llm-local:qwen2.5-1.5b-q4km
+    environment: { PORT: "8081" }
+    command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8081",
+              "-c", "8192", "-np", "2", "-t", "${LOCAL_THREADS:-6}", "--metrics"]
+    ports: ["8081:8081"]
     profiles: ["router", "qa"]
-    networks: [amypo]
 
   remote-tier:
+    <<: *llama
     build:
       context: .
-      dockerfile: docker/inference_stub.Dockerfile
-    environment:
-      TIER_NAME: remote
-      PORT: "8082"
-    ports:
-      - "8082:8082"
+      dockerfile: docker/llama.Dockerfile
+      args:
+        MODEL_REPO: bartowski/Llama-3.2-3B-Instruct-GGUF
+        MODEL_REVISION: 5ab33fa94d1d04e903623ae72c95d1696f09f9e8
+        MODEL_FILE: Llama-3.2-3B-Instruct-Q4_K_M.gguf
+        MODEL_SHA256: 6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff
+    image: amypo/llm-remote:llama3.2-3b-q4km
+    environment: { PORT: "8082" }
+    command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8082",
+              "-c", "4096", "-np", "1", "-t", "${REMOTE_THREADS:-6}", "--metrics"]
+    ports: ["8082:8082"]
     profiles: ["router", "qa"]
-    networks: [amypo]
+
+  embedding:
+    <<: *llama
+    build:
+      context: .
+      dockerfile: docker/llama.Dockerfile
+      args:
+        MODEL_REPO: Qwen/Qwen3-Embedding-0.6B-GGUF
+        MODEL_REVISION: 370f27d7550e0def9b39c1f16d3fbaa13aa67728
+        MODEL_FILE: Qwen3-Embedding-0.6B-Q8_0.gguf
+        MODEL_SHA256: 06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439
+    image: amypo/embed:qwen3-embedding-0.6b-q8
+    environment: { PORT: "8083" }
+    command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8083",
+              "--embedding", "--pooling", "last", "-c", "4096", "-np", "2",
+              "-b", "2048", "-ub", "2048", "-t", "${EMBED_THREADS:-2}", "--metrics"]
+    ports: ["8083:8083"]
+    profiles: ["router", "qa"]
+
+  reranker:
+    <<: *llama
+    build:
+      context: .
+      dockerfile: docker/llama.Dockerfile
+      args:
+        MODEL_REPO: ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF
+        MODEL_REVISION: a02f48bb4f057028298c21fa033da2b30d7742d5
+        MODEL_FILE: qwen3-reranker-0.6b-q8_0.gguf
+        MODEL_SHA256: 22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48
+    image: amypo/rerank:qwen3-reranker-0.6b-q8
+    environment: { PORT: "8084" }
+    command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8084",
+              "--rerank", "-c", "4096", "-np", "1", "-b", "4096", "-ub", "4096",
+              "-t", "${RERANK_THREADS:-2}", "--metrics"]
+    ports: ["8084:8084"]
+    profiles: ["qa"]
 
   router:
     build:
       context: .
       dockerfile: docker/router.Dockerfile
     environment:
-      GATEWAY__USE_MOCK: "true"
+      GATEWAY__USE_MOCK: "false"
       GATEWAY__LOCAL_URL: http://inference:8081
       GATEWAY__REMOTE_URL: http://remote-tier:8082
+      GATEWAY__EMBED_URL: http://embedding:8083
       <<: *db-env
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -101,6 +158,9 @@ services:
     environment:
       <<: *db-env
       SERVICES__ROUTER_URL: http://router:8000
+      GATEWAY__USE_MOCK: "false"
+      GATEWAY__EMBED_URL: http://embedding:8083
+      GATEWAY__RERANK_URL: http://reranker:8084
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

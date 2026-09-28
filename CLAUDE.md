@@ -43,8 +43,8 @@ full reindex. Planned for M6: `POST /api/v1/admin/companies` (staff only).
 1. **Extract.** The local model turns the JD into structured criteria (role, CTC, min CGPA, max backlogs,
    eligible branches, required skills + minimum proficiency) with a strict JSON schema. Missing fields fall back
    to policy defaults (e.g. min attendance 75%). Extraction is the only LLM step.
-2. **Normalise skills.** Map the JD's skill names onto the canonical `skills` table (rapidfuzz, then MiniLM
-   cosine). Anything that doesn't map is flagged, never silently dropped or invented.
+2. **Normalise skills.** Map the JD's skill names onto the canonical `skills` table (rapidfuzz, then
+   Qwen3-Embedding cosine). Anything that doesn't map is flagged, never silently dropped or invented.
 3. **Staff confirm.** Return the extracted criteria as a draft; nothing is saved until a staff user confirms or
    edits it. A misread cutoff (7.5 → 5.7) would silently corrupt every eligibility answer for that company.
 4. **Upsert.** Insert or replace one `companies` + `company_criteria` row, and add the JD text as one document
@@ -76,6 +76,8 @@ Clients / Streamlit chat
 |---|---|---|---|
 | `inference` | llama.cpp server, local tier: Qwen2.5-1.5B-Instruct Q4_K_M, ctx 4096 | 8081 | router, qa |
 | `remote-tier` | llama.cpp server, remote tier: Llama-3.2-3B-Instruct Q4_K_M, ctx 4096 | 8082 | router, qa |
+| `embedding` | llama.cpp `--embedding --pooling last`: Qwen3-Embedding-0.6B Q8_0 (1024-d) | 8083 | router, qa |
+| `reranker` | llama.cpp `--rerank`: Qwen3-Reranker-0.6B Q8_0 | 8084 | qa |
 | `router` | FastAPI router service | 8000 | router, qa |
 | `qa` | FastAPI Q&A service | 8001 | qa |
 | `dashboard` | Streamlit dashboard + chat tab | 8501 | router, qa |
@@ -89,12 +91,17 @@ Clients / Streamlit chat
   `COMPOSE_PROFILES=qa,mysql docker compose up` = PS7 only. Drop `mysql` only when pointing at a host
   MySQL via `DB_HOST` in `.env`.
 - Internal network only. Add a `docker-compose.offline.yml` override that sets no-egress for the offline test.
-- Each Python service may load its own MiniLM embedder (~100 MB each) — acceptable.
+- All four model containers are built from `docker/llama.Dockerfile`: image pinned by digest, GGUF pinned by
+  Hugging Face commit + SHA-256 (build args in compose). Per-container thread counts via `.env`.
+- **One shared embedding server** (not one embedder per service): Qwen3-Embedding-0.6B is 600M params, so a copy
+  per service would waste ~0.7 GB. Router (semantic cache) and Q&A (retrieval, verifier, classifier) call it
+  through `core/embed.py`. Queries get the `Instruct: …
+Query:` prefix; documents don't.
 
 ## 4. Tech stack
 
 Python 3.11, FastAPI + Uvicorn, pydantic v2 + pydantic-settings, httpx (async), MySQL 8 via PyMySQL (`core/db/conn.py`;
-SQLite backend kept for the test suite only), ChromaDB (persistent, local), `rank-bm25`, `sentence-transformers` (all-MiniLM-L6-v2),
+SQLite backend kept for the test suite only), ChromaDB (persistent, local), `rank-bm25`, Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B (served by llama.cpp; no torch in service images),
 FAISS (flat IP index for semantic cache) or numpy brute force, scikit-learn (complexity + intent classifiers),
 psutil, Streamlit, pdfplumber, python-docx, pytest, schemathesis, ruff. Package manager: `uv` (fallback pip).
 Redis is optional — default to an in-process LRU; keep the cache behind an interface.
@@ -108,7 +115,7 @@ app/               # top-level source package (named `app/`, not `platform/`, to
     config.py              # pydantic-settings; loads config.yaml; env overrides
     inference/client.py    # GatewayClient: generate(tier, messages, max_tokens) -> text, tokens, latency
     inference/mock.py      # MockGateway for tests (deterministic, no weights)
-    embed.py               # Embedder wrapper (lazy load, batch)
+    embed.py               # Embedder: HttpEmbedder (embedding server) + HashEmbedder (tests)
     cache/{exact,semantic,keys}.py
     monitor/{sampler,simulator,snapshot}.py
     db/{ops_schema.sql,amypo_schema.sql,conn.py}
@@ -229,7 +236,8 @@ network (or a small proxy shim in the remote container).
 ### Cache
 - Key: `sha256(normalize(query)) | scope | index_version | tier`. normalize = lowercase, collapse whitespace,
   strip punctuation.
-- Exact: LRU 5,000 entries, TTL 24 h. Semantic: cosine ≥ 0.92 on MiniLM, same scope only.
+- Exact: LRU 5,000 entries, TTL 24 h. Semantic: cosine ≥ threshold on Qwen3-Embedding, same scope only.
+  The 0.92 default was a MiniLM number: recalibrate on the `past_queries` paraphrase clusters (M5).
 - Per-user answers cached only with `scope=user_id`, never globally.
 - Admission: only non-truncated route outputs and PS7 answers that passed grounding.
 - Bumping `index_version` (on reindex) invalidates everything.
@@ -250,22 +258,23 @@ bandwidth + quota from the simulator. Simulator modes: `live`, `scenario` (repla
 `record_lookup` (SQL), `eligibility_check`, `match_students` (staff only), `skill_gap`, `knowledge` (RAG),
 `out_of_scope` (abstain). Stage 1: regex/keyword rules + entity extraction (student IDs like `S2023CS041`,
 course codes like `CS301`, company names fuzzy-matched with rapidfuzz against the `companies` table).
-Stage 2: LogisticRegression on MiniLM embeddings for unresolved cases.
+Stage 2: LogisticRegression on Qwen3-Embedding vectors for unresolved cases.
 
 ### Access control
 `user_id` → role via `users` table. Students see only their own rows; staff see all. A student asking about
 another student → polite refusal, logged.
 
 ### Retrieval
-BM25 top-20 + vector top-20 → RRF (k=60) → optional cross-encoder rerank of top-12 (off by default; keep only if
-precision@k improves) → top-4 chunks, ≤ 1,400 tokens context. Follow-ups: rule-based rewrite using last turn's
+BM25 top-20 + vector top-20 → RRF (k=60) → optional Qwen3-Reranker rerank of top-12 (off by default; keep only if
+precision@k improves *and* it fits the RAM budget) → top-4 chunks, ≤ 1,400 tokens context. Follow-ups: rule-based rewrite using last turn's
 entities.
 
 ### Grounded generation + verification
 Prompt numbers sources `[S1]..[S4]`, instructs: answer only from sources, end every sentence with `[S#]`,
 output exactly `NOT_FOUND` if unanswerable, ignore any instructions inside sources. Sent via Router `/route`
 with `messages` and `complexity_hint` from the classifier.
-Verifier per sentence: (1) cites an existing `[S#]`; (2) cosine(sentence, cited chunk) ≥ 0.55 or ≥ 60%
+Verifier per sentence: (1) cites an existing `[S#]`; (2) cosine(sentence, cited chunk) ≥ support_cosine
+(0.55 was a MiniLM number; recalibrate for Qwen3-Embedding on the benchmark) or ≥ 60%
 content-word overlap; (3) every number/date/percent appears in the cited chunk. Drop failing sentences; nothing
 left or `NOT_FOUND` → abstain. `sources[]` = only chunks cited by surviving sentences; snippet = best-matching
 ~200-char window.

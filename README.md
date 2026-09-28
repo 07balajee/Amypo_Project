@@ -50,7 +50,7 @@ Clients / Dashboard chat
 
 ## Tech stack
 
-Python 3.11, FastAPI, pydantic, MySQL 8 (PyMySQL), ChromaDB, rank-bm25, sentence-transformers (all-MiniLM-L6-v2),
+Python 3.11, FastAPI, pydantic, MySQL 8 (PyMySQL), ChromaDB, rank-bm25, Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B,
 scikit-learn, llama.cpp (Qwen2.5-1.5B-Instruct locally, Llama-3.2-3B-Instruct as the remote tier) and a
 Streamlit dashboard. Everything runs CPU-only in Docker.
 
