@@ -17,8 +17,13 @@ simulator: { mode: scenario, scenario_file: data/synthetic/scenarios/steady.csv 
 gateway:
   local_url: http://inference:8081
   remote_url: http://remote-tier:8082
+  embed_url: http://embedding:8083     # Qwen3-Embedding-0.6B (shared by router + qa)
+  rerank_url: http://reranker:8084     # Qwen3-Reranker-0.6B (qa; used only if qa.retrieval.rerank)
   pricing_file: data/synthetic/pricing.yaml
-  use_mock: true
+  use_mock: true                       # compose sets GATEWAY__USE_MOCK=false for the real stack
+  timeout_s: 25
+  tps_alpha: 0.2
+  tps_prior: { local: 30.0, remote: 15.0 }  # measured gen tok/s, docs/footprint.md (EWMA takes over)
 data: { adapter: synthetic, synthetic_dir: data/synthetic }   # adapter: synthetic | amypo
 services: { router_url: http://router:8000 }
 db:

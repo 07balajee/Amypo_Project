@@ -20,10 +20,9 @@ dependencies = [
 [project.optional-dependencies]
 router = [
     "scikit-learn>=1.5",         # complexity classifier (M3/M5)
-    "sentence-transformers>=3.0", # semantic cache embeddings (M5)
+    # Embeddings come from the `embedding` llama.cpp container (app/core/embed.py): no torch here.
 ]
 qa = [
-    "sentence-transformers>=3.0",
     "chromadb>=0.5",
     "rank-bm25>=0.2.2",
     "scikit-learn>=1.5",

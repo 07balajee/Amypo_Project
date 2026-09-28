@@ -1,5 +1,6 @@
 import pytest
 
+from app.core.inference.client import GatewayError
 from app.core.inference.mock import MockGateway
 
 
@@ -17,7 +18,7 @@ async def test_generate_is_deterministic():
 @pytest.mark.asyncio
 async def test_fail_tiers_raise():
     gw = MockGateway(fail_tiers={"remote"})
-    with pytest.raises(ConnectionError):
+    with pytest.raises(GatewayError):
         await gw.generate("remote", [{"role": "user", "content": "x"}], 16)
     assert await gw.health("remote") is False
     assert await gw.health("local") is True

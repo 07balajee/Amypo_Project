@@ -117,8 +117,18 @@ class SimulatorConfig(BaseModel):
 class GatewayConfig(BaseModel):
     local_url: str = "http://inference:8081"
     remote_url: str = "http://remote-tier:8082"
+    embed_url: str = "http://embedding:8083"
+    rerank_url: str = "http://reranker:8084"
     pricing_file: str = "data/synthetic/pricing.yaml"
     use_mock: bool = True
+    timeout_s: float = 25.0           # default per-call ceiling; the executor passes tighter ones
+    tps_alpha: float = 0.2            # EWMA weight of the newest tokens/s sample (CLAUDE.md §7)
+    # Tokens/s assumed before the first real request; set from docs/footprint.md measurements.
+    tps_prior: dict[str, float] = {"local": 30.0, "remote": 15.0}
+    embed_query_instruction: str = (
+        "Given a question from a student or staff member, retrieve passages from college records "
+        "and documents that answer the question"
+    )
 
 
 class DataConfig(BaseModel):

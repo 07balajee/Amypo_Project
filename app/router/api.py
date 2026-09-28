@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 
 from app.core.config import get_settings
 from app.core.db.conn import get_ops_conn
-from app.core.inference.client import build_gateway_client
+from app.core.inference.client import GatewayError, build_gateway_client
 from app.core.monitor.snapshot import get_monitor
 from app.router import complexity
 from app.router.schemas import (
@@ -28,16 +28,17 @@ from app.router.schemas import (
 )
 
 SERVICE_VERSION = "1.0.0"
+OFFLINE_MESSAGE = "This request needs a model and none is available right now; please try again shortly."
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
     app.state.settings = settings
+    gw = settings.gateway
     app.state.gateway = build_gateway_client(
-        use_mock=settings.gateway.use_mock,
-        local_url=settings.gateway.local_url,
-        remote_url=settings.gateway.remote_url,
+        use_mock=gw.use_mock, local_url=gw.local_url, remote_url=gw.remote_url,
+        timeout_s=gw.timeout_s, tps_prior=gw.tps_prior, tps_alpha=gw.tps_alpha,
     )
     app.state.monitor = get_monitor()
     get_ops_conn().close()  # applies schema on startup
@@ -50,8 +51,11 @@ app = FastAPI(title="AI Request Router", version=SERVICE_VERSION, lifespan=lifes
 
 @app.get("/api/v1/health")
 async def health() -> JSONResponse:
-    components = {"ops_db": "ok", "gateway": "ok"}
-    status = "ok"
+    gateway = app.state.gateway
+    tiers = {tier: await gateway.health(tier) for tier in ("local", "remote")}
+    components = {"ops_db": "ok", **{f"{t}_tier": "ok" if up else "down" for t, up in tiers.items()}}
+    # A tier being down is degraded, not down: the router can still serve cache / offline fallback.
+    status = "ok" if all(tiers.values()) else "degraded"
     body = HealthResponse(status=status, components=components, version=SERVICE_VERSION)
     return JSONResponse(content=body.model_dump(), status_code=200)
 
@@ -78,9 +82,15 @@ async def route(req: RouteRequest) -> JSONResponse:
     response_text = ""
     if not req.dry_run:
         messages = req.messages or [{"role": "user", "content": req.query}]
-        result = await app.state.gateway.generate("local", messages, req.max_tokens)
-        response_text = result.text
-        tokens_in, tokens_out = result.tokens_in, result.tokens_out
+        try:
+            result = await app.state.gateway.generate("local", messages, req.max_tokens)
+            response_text = result.text
+            tokens_in, tokens_out = result.tokens_in, result.tokens_out
+        except GatewayError as exc:
+            # Until the M5 executor (re-plan, breaker) exists: never 500, never fabricate.
+            routed_to = "offline_fallback"
+            reasoning = f"local_model failed ({exc.kind}: {exc}) -> offline_fallback; no other tier yet (M5)."
+            response_text = OFFLINE_MESSAGE
 
     latency_ms = int((time.perf_counter() - start) * 1000)
     estimated_cost = 0.0
