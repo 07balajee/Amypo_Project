@@ -97,3 +97,16 @@ def test_db_url_overrides_mysql_settings(monkeypatch):
         "db.local", 3310, "root", "p@ss", "amypo_x")
     monkeypatch.delenv("DB__MYSQL__URL")
     config_module.get_settings(reload=True)
+
+
+def test_cli_if_empty_loads_once_then_skips(amypo_conn, capsys):
+    from app.ingest.cli import main
+
+    assert main(["--if-empty", "--only", "docs"]) == 0
+    first = capsys.readouterr().out
+    assert "chunks" in first and "skipping" not in first
+    amypo_conn.execute("DELETE FROM chunks WHERE chunk_id = ?", ("faq#c1",))  # stands for a later edit
+    amypo_conn.raw.commit()
+    assert main(["--if-empty"]) == 0
+    assert "skipping" in capsys.readouterr().out
+    assert amypo_conn.execute("SELECT 1 FROM chunks WHERE chunk_id = ?", ("faq#c1",)).fetchone() is None

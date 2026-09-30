@@ -6,6 +6,8 @@ COPY app ./app
 RUN pip install --no-cache-dir ".[qa]"
 
 COPY config.yaml ./
+# Source data for the one-shot `ingest` service (runs from this image on first boot).
+COPY data/synthetic ./data/synthetic
 
 EXPOSE 8001
 HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=5 \

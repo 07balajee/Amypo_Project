@@ -4,6 +4,7 @@ into the amypo database.
     python -m app.ingest.cli                                   # uses config.yaml / env
     python -m app.ingest.cli --db-url mysql://user:pass@host:3306/amypo
     python -m app.ingest.cli --adapter amypo --only tables,docs
+    python -m app.ingest.cli --if-empty          # compose `ingest` service: first boot only
 
 The connection string can also come from DB__MYSQL__URL, which keeps the password out of your
 shell history. Vector (Chroma) and BM25 indexing are built from the `chunks` table later (M4).
@@ -24,6 +25,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db-url", help="mysql://user:pass@host:port/database (overrides config)")
     ap.add_argument("--adapter", help="data adapter: synthetic | amypo (default: data.adapter)")
     ap.add_argument("--only", default=",".join(PARTS), help=f"comma list of {', '.join(PARTS)}")
+    ap.add_argument("--if-empty", action="store_true",
+                    help="skip if the database already has documents or students (so a restart "
+                         "never overwrites data added since, e.g. companies from a JD)")
     args = ap.parse_args(argv)
 
     if args.db_url:
@@ -34,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     # Imported after settings are final so connections pick up --db-url.
     from app.core.db.conn import get_amypo_conn
     from app.ingest.adapters import get_adapter
-    from app.ingest.loaders import load_all
+    from app.ingest.loaders import has_data, load_all
 
     parts = tuple(p.strip() for p in args.only.split(",") if p.strip())
     adapter = get_adapter(args.adapter)
@@ -45,6 +49,11 @@ def main(argv: list[str] | None = None) -> int:
         else f"sqlite:{db.sqlite.amypo_db_path} (dir {db.sqlite.dir})"
     )
     print(f"ingest: adapter={adapter.name} parts={','.join(parts)} -> {target}")
+    if args.if_empty:
+        with get_amypo_conn() as conn:
+            if has_data(conn):
+                print("database already loaded; skipping (--if-empty)")
+                return 0
 
     started = time.perf_counter()
     with get_amypo_conn() as conn:

@@ -151,10 +151,31 @@ services:
     restart: on-failure
     networks: [amypo]
 
+  # One-shot: loads the configured adapter's data into MySQL on first boot, then exits; skipped
+  # when the database already has data, so restarts never overwrite later additions.
+  ingest:
+    build:
+      context: .
+      dockerfile: docker/qa.Dockerfile
+    image: amypo-platform-qa
+    command: ["python", "-m", "app.ingest.cli", "--if-empty"]
+    environment:
+      <<: *db-env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    profiles: ["qa"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+        required: false
+    restart: "no"
+    networks: [amypo]
+
   qa:
     build:
       context: .
       dockerfile: docker/qa.Dockerfile
+    image: amypo-platform-qa
     environment:
       <<: *db-env
       SERVICES__ROUTER_URL: http://router:8000
@@ -172,6 +193,8 @@ services:
     depends_on:
       router:
         condition: service_started
+      ingest:
+        condition: service_completed_successfully
       mysql:
         condition: service_healthy
         required: false

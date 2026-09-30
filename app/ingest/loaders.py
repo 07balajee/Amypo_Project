@@ -151,6 +151,10 @@ def find_dangling_record_ids(conn: DBConn) -> list[str]:
     return sorted(rid for rid in cited if not record_exists(conn, rid))
 
 
+def has_data(conn: DBConn) -> bool:
+    return any(conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in ("documents", "students"))
+
+
 def load_all(adapter: DataAdapter, conn: DBConn, parts: tuple[str, ...] = PARTS) -> LoadReport:
     unknown = set(parts) - set(PARTS)
     if unknown:
