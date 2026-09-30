@@ -13,6 +13,9 @@ qa:
   retrieval: { bm25_k: 20, vec_k: 20, rrf_k: 60, context_k: 4, context_max_tokens: 1400, rerank: false }
   chunking:  { size_tokens: 350, overlap_tokens: 60 }
   grounding: { support_cosine: 0.55, overlap_min: 0.6, abstain_below: 0.35 }
+  generation: { max_tokens: 256, router_timeout_s: 40 }
+  index_dir: ~/.amypo/chroma           # compose: /data/chroma volume
+  index_on_startup: background         # background (serve BM25-only until vectors ready) | blocking
 placement: { weights: { skills: 40, cgpa: 25, coding: 20, projects: 15 } }
 simulator:
   mode: scenario                                       # live | scenario | manual (startup)
@@ -29,6 +32,7 @@ gateway:
   use_mock: true                       # compose sets GATEWAY__USE_MOCK=false for the real stack
   timeout_s: 25
   tps_alpha: 0.2
+  temperature: 0.0                     # llama.cpp's default is 0.8; grounded answers want 0
   tps_prior: { local: 30.0, remote: 15.0 }  # measured gen tok/s, docs/footprint.md (EWMA takes over)
 data: { adapter: synthetic, synthetic_dir: data/synthetic }   # adapter: synthetic | amypo
 services: { router_url: http://router:8000 }

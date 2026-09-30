@@ -99,10 +99,20 @@ class GroundingConfig(BaseModel):
     abstain_below: float = 0.35
 
 
+class GenerationConfig(BaseModel):
+    max_tokens: int = 256
+    router_timeout_s: float = 40.0   # above the router's own 25 s local ceiling + re-plan
+
+
 class QAConfig(BaseModel):
     retrieval: RetrievalConfig = RetrievalConfig()
     chunking: ChunkingConfig = ChunkingConfig()
     grounding: GroundingConfig = GroundingConfig()
+    generation: GenerationConfig = GenerationConfig()
+    index_dir: str = "~/.amypo/chroma"   # Chroma persistence; compose mounts a volume here
+    # background: serve BM25-only until vectors are ready (never block startup on the embedder);
+    # blocking: build before serving (tests, eval).
+    index_on_startup: Literal["background", "blocking"] = "background"
 
 
 class PlacementWeights(BaseModel):
@@ -133,6 +143,7 @@ class GatewayConfig(BaseModel):
     use_mock: bool = True
     timeout_s: float = 25.0           # default per-call ceiling; the executor passes tighter ones
     tps_alpha: float = 0.2            # EWMA weight of the newest tokens/s sample (CLAUDE.md §7)
+    temperature: float = 0.0          # llama.cpp defaults to 0.8; grounded answers + caching want 0
     # Tokens/s assumed before the first real request; set from docs/footprint.md measurements.
     tps_prior: dict[str, float] = {"local": 30.0, "remote": 15.0}
     embed_query_instruction: str = (

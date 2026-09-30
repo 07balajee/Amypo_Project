@@ -160,6 +160,11 @@ paths:
   /api/v1/admin/reindex:
     post:
       summary: Admin Reindex
+      description: 'Re-read chunks (after `python -m app.ingest.cli`) and rebuild
+        BM25 + vectors. Old router
+
+        cache entries can''t be served for the new content: their key includes the
+        grounded prompt.'
       operationId: admin_reindex_api_v1_admin_reindex_post
       responses:
         '200':

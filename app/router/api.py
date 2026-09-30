@@ -73,6 +73,7 @@ async def lifespan(app: FastAPI):
     app.state.gateway = build_gateway_client(
         use_mock=gw.use_mock, local_url=gw.local_url, remote_url=gw.remote_url,
         timeout_s=gw.timeout_s, tps_prior=gw.tps_prior, tps_alpha=gw.tps_alpha,
+        temperature=gw.temperature,
     )
     get_ops_conn().close()  # applies schema on startup
     app.state.sampler = _build_sampler(settings, app.state.gateway)

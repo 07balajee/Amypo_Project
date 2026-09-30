@@ -97,10 +97,12 @@ class HttpGatewayClient:
         timeout_s: float = 25.0,
         tps_prior: dict[str, float] | None = None,
         tps_alpha: float = 0.2,
+        temperature: float = 0.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._urls: dict[Tier, str] = {"local": local_url, "remote": remote_url}
         self._timeout_s = timeout_s
+        self._temperature = temperature
         self._client = httpx.AsyncClient(timeout=timeout_s, transport=transport)
         self._tps = TpsTracker(tps_prior or {"local": 30.0, "remote": 15.0}, tps_alpha)
 
@@ -112,7 +114,8 @@ class HttpGatewayClient:
         try:
             resp = await self._client.post(
                 f"{self._urls[tier]}/v1/chat/completions",
-                json={"messages": messages, "max_tokens": max_tokens, "stream": False},
+                json={"messages": messages, "max_tokens": max_tokens, "stream": False,
+                      "temperature": self._temperature},
                 timeout=timeout_s or self._timeout_s,
             )
             resp.raise_for_status()
@@ -167,7 +170,7 @@ class HttpGatewayClient:
 
 def build_gateway_client(
     use_mock: bool, local_url: str, remote_url: str, timeout_s: float = 25.0,
-    tps_prior: dict[str, float] | None = None, tps_alpha: float = 0.2,
+    tps_prior: dict[str, float] | None = None, tps_alpha: float = 0.2, temperature: float = 0.0,
 ) -> GatewayClient:
     if use_mock:
         from app.core.inference.mock import MockGateway
@@ -175,5 +178,5 @@ def build_gateway_client(
         return MockGateway()
     return HttpGatewayClient(
         local_url=local_url, remote_url=remote_url, timeout_s=timeout_s,
-        tps_prior=tps_prior, tps_alpha=tps_alpha,
+        tps_prior=tps_prior, tps_alpha=tps_alpha, temperature=temperature,
     )

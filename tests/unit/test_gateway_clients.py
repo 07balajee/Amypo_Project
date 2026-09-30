@@ -42,7 +42,7 @@ async def test_generate_parses_usage_and_server_tps():
     r = await gw.generate("local", MSG, 64)
     assert (r.text, r.tokens_in, r.tokens_out, r.truncated) == ("hello", 5, 12, False)
     assert seen["url"] == "http://local/v1/chat/completions"
-    assert seen["body"] == {"messages": MSG, "max_tokens": 64, "stream": False}
+    assert seen["body"] == {"messages": MSG, "max_tokens": 64, "stream": False, "temperature": 0.0}
     assert gw.tokens_per_second("local") == 21.5  # first sample replaces the prior
     assert gw.tokens_per_second("remote") == 5.0
 

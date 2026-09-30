@@ -161,6 +161,9 @@ services:
       GATEWAY__USE_MOCK: "false"
       GATEWAY__EMBED_URL: http://embedding:8083
       GATEWAY__RERANK_URL: http://reranker:8084
+      QA__INDEX_DIR: /data/chroma   # vectors embedded once, reused across restarts
+    volumes:
+      - qa-index:/data/chroma
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -192,3 +195,4 @@ networks:
 
 volumes:
   mysql-data:
+  qa-index:
