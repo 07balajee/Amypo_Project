@@ -1,7 +1,9 @@
 """Router service — POST /api/v1/route, GET /api/v1/resource-status, GET /api/v1/health,
-/api/v1/admin/*. See CLAUDE.md §6 for the exact contract and §14 M0 for this milestone's scope:
-a working skeleton with stub decision logic (always local_model) — the real decision engine
-(cache/remote/offline candidates, feasibility, hysteresis, breaker) lands in M3/M5.
+/api/v1/admin/*. See CLAUDE.md §6 for the exact contract.
+
+Per request: latest Snapshot -> complexity -> cache lookup -> decide() -> Executor -> route_log.
+M3 routes between cache, local_model and offline_fallback; cloud_api, the quota ledger, breaker,
+semantic cache and hysteresis land in M5.
 """
 from __future__ import annotations
 
@@ -15,12 +17,15 @@ import yaml
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
+from app.core.cache.exact import ExactCache
 from app.core.config import REPO_ROOT, Settings, get_settings
 from app.core.db.conn import get_ops_conn
-from app.core.inference.client import GatewayClient, GatewayError, build_gateway_client
+from app.core.inference.client import GatewayClient, build_gateway_client
 from app.core.monitor.sampler import ResourceSampler
 from app.core.monitor.simulator import ScenarioTrace, Simulator, resolve_scenario
 from app.router import complexity
+from app.router.decision import decide
+from app.router.executor import Executor, Outcome
 from app.router.schemas import (
     DecisionLogEntry,
     HealthResponse,
@@ -32,7 +37,6 @@ from app.router.schemas import (
 )
 
 SERVICE_VERSION = "1.0.0"
-OFFLINE_MESSAGE = "This request needs a model and none is available right now; please try again shortly."
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +76,11 @@ async def lifespan(app: FastAPI):
     )
     get_ops_conn().close()  # applies schema on startup
     app.state.sampler = _build_sampler(settings, app.state.gateway)
+    app.state.cache = ExactCache(
+        max_entries=settings.cache.max_entries, ttl_s=settings.cache.ttl_hours * 3600,
+        index_version=settings.cache.index_version,
+    )
+    app.state.executor = Executor(app.state.gateway, app.state.cache, settings.router)
     await app.state.sampler.start()
     yield
     await app.state.sampler.stop()
@@ -104,48 +113,42 @@ async def route(req: RouteRequest) -> JSONResponse:
 
     snap = app.state.sampler.latest
     comp = complexity.score(req.query, req.complexity_hint)
-    routed_to = "local_model"
-    reasoning = (
-        f"M0 stub decision engine: always routes to local_model "
-        f"(complexity={comp.label}, prob={comp.prob}); full candidate scoring lands in M5."
-    )
+    hit = app.state.cache.lookup(req.query, req.user_scope, req.messages)
+    decision = decide(comp, snap, settings.router, hit, req.max_tokens)
+    decision_ms = round((time.perf_counter() - start) * 1000, 2)
 
-    tokens_in = tokens_out = 0
-    response_text = ""
-    if not req.dry_run:
-        messages = req.messages or [{"role": "user", "content": req.query}]
-        try:
-            result = await app.state.gateway.generate("local", messages, req.max_tokens)
-            response_text = result.text
-            tokens_in, tokens_out = result.tokens_in, result.tokens_out
-        except GatewayError as exc:
-            # Until the M5 executor (re-plan, breaker) exists: never 500, never fabricate.
-            routed_to = "offline_fallback"
-            reasoning = f"local_model failed ({exc.kind}: {exc}) -> offline_fallback; no other tier yet (M5)."
-            response_text = OFFLINE_MESSAGE
+    if req.dry_run:  # decide only (used by the eval)
+        outcome = Outcome(decision, "", decision.reasoning)
+    else:
+        outcome = await app.state.executor.run(req, comp, snap, decision)
 
-    latency_ms = int((time.perf_counter() - start) * 1000)
-    estimated_cost = 0.0
-
+    final = outcome.decision
     body = RouteResponse(
         request_id=req.request_id,
-        routed_to=routed_to,
-        reasoning=reasoning,
-        latency_ms=latency_ms,
-        estimated_cost=estimated_cost,
-        response=response_text,
+        routed_to=final.path,
+        reasoning=outcome.reasoning,
+        latency_ms=int((time.perf_counter() - start) * 1000),
+        estimated_cost=0.0,  # every M3 path is free; cloud_api pricing lands in M5
+        response=outcome.response,
         meta=RouteMeta(
             complexity=comp.label,
             complexity_prob=comp.prob,
-            candidates=[routed_to],
-            replanned=False,
-            cache_level=None,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
+            candidates=[c.path for c in final.candidates],
+            replanned=outcome.replanned,
+            cache_level=final.cache_hit.level if final.cache_hit else None,
+            tokens_in=outcome.tokens_in,
+            tokens_out=outcome.tokens_out,
         ),
     )
-
-    _log_decision(req, body, snap.to_dict())
+    trace = {
+        "candidates": [c.to_dict() for c in decision.candidates],
+        "infeasible": decision.infeasible,
+        "decision_ms": decision_ms,
+        "cached_key": outcome.cached_key,
+    }
+    if outcome.replanned:
+        trace["replan_candidates"] = [c.to_dict() for c in final.candidates]
+    _log_decision(req, body, trace, snap.to_dict())
 
     payload = body.model_dump()
     if settings.strict_contract:
@@ -154,7 +157,7 @@ async def route(req: RouteRequest) -> JSONResponse:
     return JSONResponse(content=payload, status_code=200)
 
 
-def _log_decision(req: RouteRequest, resp: RouteResponse, snapshot: dict) -> None:
+def _log_decision(req: RouteRequest, resp: RouteResponse, trace: dict, snapshot: dict) -> None:
     with get_ops_conn() as conn:
         conn.execute(
             """REPLACE INTO route_log
@@ -179,7 +182,7 @@ def _log_decision(req: RouteRequest, resp: RouteResponse, snapshot: dict) -> Non
                 resp.meta.tokens_out,
                 resp.meta.cache_level,
                 int(resp.meta.replanned),
-                ",".join(resp.meta.candidates),
+                json.dumps(trace),
                 json.dumps(snapshot),
             ),
         )

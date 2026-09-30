@@ -55,6 +55,11 @@ class Concurrency(BaseModel):
     local: int = 2
 
 
+class Timeouts(BaseModel):
+    local_max_s: float = 25.0   # CLAUDE.md §7: min(25 s, 2 x max_tokens / local_tps) ...
+    local_min_s: float = 10.0   # ... floored: covers prompt processing + a cold (paged-out) model
+
+
 class RouterConfig(BaseModel):
     thresholds: Thresholds = Thresholds()
     weights: Weights = Weights()
@@ -63,6 +68,7 @@ class RouterConfig(BaseModel):
     hysteresis: Hysteresis = Hysteresis()
     scarcity_k: float = 2.0
     concurrency: Concurrency = Concurrency()
+    timeouts: Timeouts = Timeouts()
     quota_unit: str = "requests"
 
 
@@ -70,6 +76,7 @@ class CacheConfig(BaseModel):
     semantic_threshold: float = 0.92
     ttl_hours: int = 24
     max_entries: int = 5000
+    index_version: str = "0"   # bumped on reindex (M4); part of every cache key
 
 
 class RetrievalConfig(BaseModel):

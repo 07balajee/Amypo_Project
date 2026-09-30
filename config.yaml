@@ -6,8 +6,9 @@ router:
   hysteresis: { margin_pct: 10, samples: 3 }
   scarcity_k: 2.0
   concurrency: { local: 2 }
+  timeouts:   { local_max_s: 25, local_min_s: 10 }  # local: clamp(2 x max_tokens / tps, min, max)
   quota_unit: requests
-cache: { semantic_threshold: 0.92, ttl_hours: 24, max_entries: 5000 }
+cache: { semantic_threshold: 0.92, ttl_hours: 24, max_entries: 5000, index_version: "0" }
 qa:
   retrieval: { bm25_k: 20, vec_k: 20, rrf_k: 60, context_k: 4, context_max_tokens: 1400, rerank: false }
   chunking:  { size_tokens: 350, overlap_tokens: 60 }

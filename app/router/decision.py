@@ -1,0 +1,142 @@
+"""Decision engine (CLAUDE.md §7): pick cache | local_model | cloud_api | offline_fallback.
+
+Pure function of (complexity, snapshot, cache hit, config): no I/O, so it is cheap (< 20 ms p95)
+and table-testable. M3 scope: cache, local_model and offline_fallback. The cloud_api candidate
+(bandwidth/quota/breaker feasibility, price x scarcity), hysteresis and the retrieval-backed
+fallback quality land in M5 without changing this interface.
+
+    required  = REQUIRED[complexity]
+    cache hit with quality >= required            -> cache
+    candidates = feasible tiers + offline_fallback (always)
+    ok   = [c for c in candidates if c.quality >= required] or [highest-quality candidate]
+    best = argmin  W_COST*cost + W_LAT*latency_s + W_Q*max(0, required - quality)
+
+The reasoning string is built from the same numbers that decided, so it can be audited.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+
+from app.core.cache.exact import CacheHit
+from app.core.config import RouterConfig
+from app.core.monitor.snapshot import Snapshot
+from app.router.complexity import ComplexityResult
+
+TIER_PATH = {"local": "local_model", "remote": "cloud_api"}
+# Offline fallback answers instantly and, until M5 adds FAQ/past-answer retrieval, can only say
+# "try again later", so it contributes no quality.
+OFFLINE_LATENCY_S = 0.05
+OFFLINE_QUALITY = 0
+
+
+@dataclass(frozen=True)
+class Candidate:
+    path: str
+    quality: int
+    cost: float
+    latency_s: float
+    score: float = 0.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class Decision:
+    path: str
+    required: int
+    candidates: tuple[Candidate, ...]
+    infeasible: dict[str, str]      # path -> why, with the numbers
+    cache_hit: CacheHit | None      # the hit that was used (path == "cache"), else None
+    reasoning: str
+
+    @property
+    def chosen(self) -> Candidate | None:
+        return next((c for c in self.candidates if c.path == self.path), None)
+
+
+def local_feasibility(snap: Snapshot, cfg: RouterConfig) -> tuple[bool, str]:
+    th = cfg.thresholds
+    checks = [
+        (snap.ram_available_mb >= th.local_min_ram_mb,
+         f"RAM {snap.ram_available_mb:.0f} MB", ">=", "<", f"{th.local_min_ram_mb} MB floor"),
+        (snap.cpu_load_pct < th.local_max_cpu_pct,
+         f"CPU {snap.cpu_load_pct:.0f}%", "<", ">=", f"{th.local_max_cpu_pct}% ceiling"),
+        (snap.local_queue < th.local_max_queue,
+         f"queue {snap.local_queue}", "<", ">=", f"{th.local_max_queue} max"),
+    ]
+    failed = [f"{value} {bad} {limit}" for ok, value, _, bad, limit in checks if not ok]
+    if failed:
+        return False, "; ".join(failed)
+    return True, ", ".join(f"{value} {good} {limit}" for _, value, good, _, limit in checks)
+
+
+def local_latency_s(snap: Snapshot, cfg: RouterConfig, out_tokens: int) -> float:
+    """Queue wait (requests ahead, served `concurrency` at a time) + our own generation."""
+    per_request = out_tokens / max(snap.local_tps, 0.1)
+    return snap.local_queue * per_request / cfg.concurrency.local + per_request
+
+
+def _score(c: Candidate, required: int, cfg: RouterConfig) -> float:
+    w = cfg.weights
+    return w.cost * c.cost + w.latency * c.latency_s + w.quality * max(0, required - c.quality)
+
+
+def decide(
+    comp: ComplexityResult,
+    snap: Snapshot,
+    cfg: RouterConfig,
+    hit: CacheHit | None,
+    max_tokens: int,
+    exclude: frozenset[str] = frozenset(),
+) -> Decision:
+    required = getattr(cfg.required, comp.label)
+    head = f"complexity {comp.label} (p={comp.prob:.2f}) needs quality >= {required}."
+
+    if hit is not None and hit.entry.quality >= required:
+        source = TIER_PATH.get(hit.entry.tier, hit.entry.tier)
+        reason = (f"{head} {hit.level} cache hit (stored from {source}, quality {hit.entry.quality} "
+                  f">= {required}) -> cache.")
+        cand = Candidate("cache", hit.entry.quality, 0.0, 0.0)
+        return Decision("cache", required, (cand,), {}, hit, reason)
+
+    notes = [head]
+    if hit is not None:
+        notes.append(f"cache: {hit.level} hit has quality {hit.entry.quality} < {required}, not used.")
+    else:
+        notes.append("cache: miss.")
+
+    raw: list[Candidate] = []
+    infeasible: dict[str, str] = {}
+    if "local_model" in exclude:
+        infeasible["local_model"] = "excluded after failure"
+    else:
+        ok, why = local_feasibility(snap, cfg)
+        if ok:
+            lat = local_latency_s(snap, cfg, max_tokens)
+            raw.append(Candidate("local_model", getattr(cfg.quality.local, comp.label), 0.0, lat))
+            notes.append(f"local_model: feasible ({why}); quality {raw[-1].quality}, "
+                         f"est. {lat:.1f} s at {snap.local_tps:.1f} tok/s.")
+        else:
+            infeasible["local_model"] = why
+            notes.append(f"local_model: infeasible ({why}).")
+    infeasible["cloud_api"] = "remote tier not wired yet (M5)"
+    raw.append(Candidate("offline_fallback", OFFLINE_QUALITY, 0.0, OFFLINE_LATENCY_S))
+
+    cands = tuple(Candidate(c.path, c.quality, c.cost, c.latency_s, round(_score(c, required, cfg), 3))
+                  for c in raw)
+    ok = [c for c in cands if c.quality >= required]
+    if not ok:
+        top = max(c.quality for c in cands)
+        ok = [c for c in cands if c.quality == top]
+        notes.append(f"no candidate reaches quality {required}; best available is {top}.")
+    best = min(ok, key=lambda c: c.score)
+
+    w = cfg.weights
+    notes.append(
+        f"-> {best.path}: score {best.score} = cost {best.cost:.2f} + {w.latency}x{best.latency_s:.1f} s"
+        f" + {w.quality}x{max(0, required - best.quality)} quality gap"
+        + (f" (vs {', '.join(f'{c.path} {c.score}' for c in cands if c is not best)})."
+           if len(cands) > 1 else ".")
+    )
+    return Decision(best.path, required, cands, infeasible, None, " ".join(notes))
