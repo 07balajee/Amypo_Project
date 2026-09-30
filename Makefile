@@ -43,8 +43,15 @@ eval-router:
 eval-qa:
 	$(PY) -m app.eval.run_qa_eval
 
+# Full down first: switching the live network to internal reconnects containers without their
+# service aliases (mysql, qa, ...), so name resolution fails. `ingest` is one-shot, hence no
+# --abort-on-container-exit. The normal stack is restored afterwards.
+OFFLINE := docker compose -f docker-compose.yml -f docker-compose.offline.yml
 offline-test:
-	docker compose -f docker-compose.yml -f docker-compose.offline.yml up --build --abort-on-container-exit
+	docker compose down
+	$(OFFLINE) up -d --build --wait
+	$(OFFLINE) exec -T router python - < scripts/offline_check.py; status=$$?; \
+	$(OFFLINE) down; docker compose up -d; exit $$status
 
 clean:
 	docker compose down -v
