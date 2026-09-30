@@ -5,17 +5,21 @@ a working skeleton with stub decision logic (always local_model) — the real de
 """
 from __future__ import annotations
 
+import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
-from fastapi import FastAPI, Query
+import yaml
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from app.core.config import get_settings
+from app.core.config import REPO_ROOT, Settings, get_settings
 from app.core.db.conn import get_ops_conn
-from app.core.inference.client import GatewayError, build_gateway_client
-from app.core.monitor.snapshot import get_monitor
+from app.core.inference.client import GatewayClient, GatewayError, build_gateway_client
+from app.core.monitor.sampler import ResourceSampler
+from app.core.monitor.simulator import ScenarioTrace, Simulator, resolve_scenario
 from app.router import complexity
 from app.router.schemas import (
     DecisionLogEntry,
@@ -30,6 +34,32 @@ from app.router.schemas import (
 SERVICE_VERSION = "1.0.0"
 OFFLINE_MESSAGE = "This request needs a model and none is available right now; please try again shortly."
 
+log = logging.getLogger(__name__)
+
+
+def _scenarios_dir(settings: Settings):
+    return (REPO_ROOT / settings.simulator.scenario_file).parent
+
+
+def _build_sampler(settings: Settings, gateway: GatewayClient) -> ResourceSampler:
+    sim_cfg = settings.simulator
+    pricing_path = REPO_ROOT / settings.gateway.pricing_file
+    daily_quota = 0.0
+    if pricing_path.is_file():
+        pricing = yaml.safe_load(pricing_path.read_text(encoding="utf-8")) or {}
+        daily_quota = float(pricing.get("quota", {}).get("daily_limit", 0))
+    simulator = Simulator(loop=sim_cfg.loop)
+    if sim_cfg.mode == "scenario":
+        try:
+            path = resolve_scenario(sim_cfg.scenario_file, _scenarios_dir(settings))
+            simulator.set_scenario(ScenarioTrace.from_csv(path))
+        except ValueError as exc:  # missing/bad trace: serve live readings rather than not start
+            log.warning("simulator falling back to live mode: %s", exc)
+    return ResourceSampler(
+        simulator, gateway, live_bandwidth_kbps=sim_cfg.live_bandwidth_kbps,
+        live_quota_remaining=daily_quota, interval_s=sim_cfg.sample_interval_s,
+    )
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -40,9 +70,11 @@ async def lifespan(app: FastAPI):
         use_mock=gw.use_mock, local_url=gw.local_url, remote_url=gw.remote_url,
         timeout_s=gw.timeout_s, tps_prior=gw.tps_prior, tps_alpha=gw.tps_alpha,
     )
-    app.state.monitor = get_monitor()
     get_ops_conn().close()  # applies schema on startup
+    app.state.sampler = _build_sampler(settings, app.state.gateway)
+    await app.state.sampler.start()
     yield
+    await app.state.sampler.stop()
     await app.state.gateway.aclose()
 
 
@@ -62,8 +94,7 @@ async def health() -> JSONResponse:
 
 @app.get("/api/v1/resource-status", response_model=ResourceStatus)
 async def resource_status() -> ResourceStatus:
-    snap = app.state.monitor.get_snapshot()
-    return ResourceStatus(**snap.to_dict())
+    return ResourceStatus(**app.state.sampler.latest.contract_dict())
 
 
 @app.post("/api/v1/route")
@@ -71,6 +102,7 @@ async def route(req: RouteRequest) -> JSONResponse:
     settings = app.state.settings
     start = time.perf_counter()
 
+    snap = app.state.sampler.latest
     comp = complexity.score(req.query, req.complexity_hint)
     routed_to = "local_model"
     reasoning = (
@@ -113,7 +145,7 @@ async def route(req: RouteRequest) -> JSONResponse:
         ),
     )
 
-    _log_decision(req, body)
+    _log_decision(req, body, snap.to_dict())
 
     payload = body.model_dump()
     if settings.strict_contract:
@@ -122,7 +154,7 @@ async def route(req: RouteRequest) -> JSONResponse:
     return JSONResponse(content=payload, status_code=200)
 
 
-def _log_decision(req: RouteRequest, resp: RouteResponse) -> None:
+def _log_decision(req: RouteRequest, resp: RouteResponse, snapshot: dict) -> None:
     with get_ops_conn() as conn:
         conn.execute(
             """REPLACE INTO route_log
@@ -148,27 +180,37 @@ def _log_decision(req: RouteRequest, resp: RouteResponse) -> None:
                 resp.meta.cache_level,
                 int(resp.meta.replanned),
                 ",".join(resp.meta.candidates),
-                None,
+                json.dumps(snapshot),
             ),
         )
 
 
 @app.post("/api/v1/admin/simulate")
 async def admin_simulate(req: SimulateRequest) -> dict:
-    monitor = app.state.monitor
+    """live: clear everything. scenario: replay `scenario_file` (default from config) from t=0, or
+    hold it at `t_sec`; clears manual overrides. manual: override the given fields on top of whatever
+    is running. Returns the resulting snapshot."""
+    sampler: ResourceSampler = app.state.sampler
+    sim = sampler.simulator
     if req.mode == "live":
-        monitor.clear_overrides()
+        sim.set_live()
+    elif req.mode == "scenario":
+        name = req.scenario_file or app.state.settings.simulator.scenario_file
+        try:
+            path = resolve_scenario(name, _scenarios_dir(app.state.settings))
+            trace = ScenarioTrace.from_csv(path)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        sim.set_scenario(trace, t_sec=req.t_sec)
     else:
-        monitor.set_manual(
+        sim.set_manual(
             ram_available_mb=req.ram_available_mb,
             bandwidth_kbps=req.bandwidth_kbps,
             api_quota_remaining=req.api_quota_remaining,
             cpu_load_pct=req.cpu_load_pct,
         )
-    note = None
-    if req.mode == "scenario":
-        note = "scenario CSV replay lands in M3; overrides applied manually for now"
-    return {"ok": True, "mode": req.mode, "note": note}
+    snap = await sampler.sample()
+    return {"ok": True, "mode": req.mode, "snapshot": snap.to_dict()}
 
 
 @app.get("/api/v1/admin/decisions", response_model=list[DecisionLogEntry])

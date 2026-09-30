@@ -13,7 +13,12 @@ qa:
   chunking:  { size_tokens: 350, overlap_tokens: 60 }
   grounding: { support_cosine: 0.55, overlap_min: 0.6, abstain_below: 0.35 }
 placement: { weights: { skills: 40, cgpa: 25, coding: 20, projects: 15 } }
-simulator: { mode: scenario, scenario_file: data/synthetic/scenarios/steady.csv }
+simulator:
+  mode: scenario                                       # live | scenario | manual (startup)
+  scenario_file: data/synthetic/scenarios/steady.csv  # its folder holds the selectable scenarios
+  loop: true
+  sample_interval_s: 1.0
+  live_bandwidth_kbps: 1000                            # live mode: no bandwidth probe offline
 gateway:
   local_url: http://inference:8081
   remote_url: http://remote-tier:8082

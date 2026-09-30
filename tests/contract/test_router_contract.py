@@ -77,3 +77,41 @@ def test_admin_decisions_logs_route_calls(router_client):
     assert resp.status_code == 200
     body = resp.json()
     assert any(d["request_id"] == "r-004" for d in body)
+
+
+def test_admin_simulate_scenario_pinned_at_t_sec(router_client):
+    resp = router_client.post(
+        "/api/v1/admin/simulate", json={"mode": "scenario", "scenario_file": "ram_squeeze", "t_sec": 150}
+    )
+    assert resp.status_code == 200
+    status = router_client.get("/api/v1/resource-status").json()
+    assert status["ram_available_mb"] == 917
+    assert status["source"] == "scenario"
+
+
+def test_admin_simulate_rejects_unknown_scenario(router_client):
+    resp = router_client.post(
+        "/api/v1/admin/simulate", json={"mode": "scenario", "scenario_file": "../../config.yaml"}
+    )
+    assert resp.status_code == 422
+
+
+def test_admin_simulate_live_clears_overrides(router_client):
+    router_client.post("/api/v1/admin/simulate", json={"mode": "manual", "bandwidth_kbps": 32})
+    router_client.post("/api/v1/admin/simulate", json={"mode": "live"})
+    status = router_client.get("/api/v1/resource-status").json()
+    assert status["source"] == "live"
+    assert status["bandwidth_kbps"] != 32
+
+
+def test_route_log_records_snapshot(router_client):
+    import json
+
+    from app.core.db.conn import get_ops_conn
+
+    router_client.post("/api/v1/admin/simulate", json={"mode": "scenario", "scenario_file": "steady", "t_sec": 30})
+    router_client.post("/api/v1/route", json={"request_id": "r-snap", "query": "hi", "dry_run": True})
+    with get_ops_conn() as conn:
+        row = conn.execute("SELECT snapshot_json FROM route_log WHERE request_id = ?", ("r-snap",)).fetchone()
+    snap = json.loads(row["snapshot_json"])
+    assert snap["scenario"] == "steady" and snap["t_sec"] == 30

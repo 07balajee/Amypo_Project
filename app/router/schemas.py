@@ -62,6 +62,7 @@ class SimulateRequest(BaseModel):
     api_quota_remaining: float | None = None
     cpu_load_pct: float | None = None
     scenario_file: str | None = None
+    t_sec: float | None = Field(default=None, ge=0)  # scenario mode: hold the trace at this time (eval)
 
 
 class DecisionLogEntry(BaseModel):

@@ -110,8 +110,11 @@ class PlacementConfig(BaseModel):
 
 
 class SimulatorConfig(BaseModel):
-    mode: str = "scenario"
-    scenario_file: str = "data/synthetic/scenarios/steady.csv"
+    mode: Literal["live", "scenario", "manual"] = "scenario"   # startup mode
+    scenario_file: str = "data/synthetic/scenarios/steady.csv"  # its folder = allowed scenarios
+    loop: bool = True                 # replay the trace forever (demo); eval pins t_sec instead
+    sample_interval_s: float = 1.0
+    live_bandwidth_kbps: float = 1000.0  # no live bandwidth probe on an offline box
 
 
 class GatewayConfig(BaseModel):

@@ -6,6 +6,9 @@ COPY app ./app
 RUN pip install --no-cache-dir ".[router]"
 
 COPY config.yaml ./
+# Simulator traces + remote-tier pricing/quota (paths come from config.yaml).
+COPY data/synthetic/scenarios ./data/synthetic/scenarios
+COPY data/synthetic/pricing.yaml ./data/synthetic/pricing.yaml
 
 ENV GATEWAY__USE_MOCK=false
 EXPOSE 8000

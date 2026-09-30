@@ -63,6 +63,13 @@ paths:
   /api/v1/admin/simulate:
     post:
       summary: Admin Simulate
+      description: 'live: clear everything. scenario: replay `scenario_file` (default
+        from config) from t=0, or
+
+        hold it at `t_sec`; clears manual overrides. manual: override the given fields
+        on top of whatever
+
+        is running. Returns the resulting snapshot.'
       operationId: admin_simulate_api_v1_admin_simulate_post
       requestBody:
         content:
@@ -324,6 +331,12 @@ components:
           - type: string
           - type: 'null'
           title: Scenario File
+        t_sec:
+          anyOf:
+          - type: number
+            minimum: 0.0
+          - type: 'null'
+          title: T Sec
       type: object
       required:
       - mode
