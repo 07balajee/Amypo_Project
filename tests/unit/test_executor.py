@@ -23,7 +23,7 @@ def req(**kw) -> RouteRequest:
 
 
 async def run(gw, r, cache=None):
-    cache = cache or ExactCache()
+    cache = cache if cache is not None else ExactCache()  # empty ExactCache is falsy
     d = decide(LOW, SNAP, CFG, cache.lookup(r.query, r.user_scope, r.messages), r.max_tokens)
     return await Executor(gw, cache, CFG).run(r, LOW, SNAP, d), cache
 

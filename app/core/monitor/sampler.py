@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import psutil
@@ -26,7 +27,7 @@ class ResourceSampler:
         simulator: Simulator,
         gateway: GatewayClient,
         live_bandwidth_kbps: float,
-        live_quota_remaining: float,
+        live_quota_remaining: float | Callable[[], float],
         interval_s: float = 1.0,
     ) -> None:
         self.simulator = simulator
@@ -49,7 +50,7 @@ class ResourceSampler:
             "ram_available_mb": psutil.virtual_memory().available / 2**20,
             "cpu_load_pct": psutil.cpu_percent(interval=None),
             "bandwidth_kbps": self._live_bandwidth,
-            "api_quota_remaining": self._live_quota,
+            "api_quota_remaining": self._live_quota() if callable(self._live_quota) else self._live_quota,
         }
         values, source = self.simulator.apply(live)
         local_q, remote_q = await asyncio.gather(

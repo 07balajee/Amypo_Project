@@ -8,7 +8,8 @@ import hashlib
 
 from app.core.inference.client import GatewayError, GenerateResult, Tier
 
-_TOKENS_PER_SECOND = {"local": 18.0, "remote": 40.0}
+# Measured generation speeds (docs/footprint.md): the 3B remote tier is about half as fast as local.
+_TOKENS_PER_SECOND = {"local": 30.0, "remote": 15.0}
 _BASE_LATENCY_MS = {"local": 120, "remote": 60}
 
 

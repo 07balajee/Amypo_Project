@@ -58,6 +58,13 @@ class Concurrency(BaseModel):
 class Timeouts(BaseModel):
     local_max_s: float = 25.0   # CLAUDE.md §7: min(25 s, 2 x max_tokens / local_tps) ...
     local_min_s: float = 10.0   # ... floored: covers prompt processing + a cold (paged-out) model
+    remote_s: float = 15.0      # cloud_api, including the simulated network delay
+
+
+class BreakerConfig(BaseModel):
+    failures: int = 3           # failures within window_s that open the remote breaker
+    window_s: float = 30.0
+    cooldown_s: float = 20.0    # open -> half_open
 
 
 class ComplexityConfig(BaseModel):
@@ -74,7 +81,9 @@ class RouterConfig(BaseModel):
     scarcity_k: float = 2.0
     concurrency: Concurrency = Concurrency()
     timeouts: Timeouts = Timeouts()
-    quota_unit: str = "requests"
+    quota_unit: str = "requests"   # requests | tokens
+    quota_reserve_pct: float = 20.0  # below this share of the daily quota, cloud_api serves high only
+    breaker: BreakerConfig = BreakerConfig()
     complexity: ComplexityConfig = ComplexityConfig()
 
 

@@ -6,8 +6,10 @@ router:
   hysteresis: { margin_pct: 10, samples: 3 }
   scarcity_k: 2.0
   concurrency: { local: 2 }
-  timeouts:   { local_max_s: 25, local_min_s: 10 }  # local: clamp(2 x max_tokens / tps, min, max)
-  quota_unit: requests
+  timeouts:   { local_max_s: 25, local_min_s: 10, remote_s: 15 }  # local: clamp(2 x max_tokens / tps, min, max)
+  quota_unit: requests        # requests | tokens; daily limit comes from gateway.pricing_file
+  quota_reserve_pct: 20       # last 20% of the daily quota is kept for high-complexity requests
+  breaker:    { failures: 3, window_s: 30, cooldown_s: 20 }
   complexity: { model_path: data/models/complexity.joblib, hint_weight: 0.6 }  # train: python -m app.router.complexity
 cache: { semantic_threshold: 0.92, ttl_hours: 24, max_entries: 5000, index_version: "0" }
 qa:

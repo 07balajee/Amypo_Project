@@ -2,8 +2,8 @@
 /api/v1/admin/*. See CLAUDE.md §6 for the exact contract.
 
 Per request: latest Snapshot -> complexity -> cache lookup -> decide() -> Executor -> route_log.
-M3 routes between cache, local_model and offline_fallback; cloud_api, the quota ledger, breaker,
-semantic cache and hysteresis land in M5.
+cloud_api is the simulated remote tier (ADR-1): priced and rationed from gateway.pricing_file, with a
+persisted daily quota ledger and a circuit breaker. Semantic cache and hysteresis land later in M5.
 """
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
-import yaml
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
@@ -21,11 +20,14 @@ from app.core.cache.exact import ExactCache
 from app.core.config import REPO_ROOT, Settings, get_settings
 from app.core.db.conn import get_ops_conn
 from app.core.inference.client import GatewayClient, build_gateway_client
+from app.core.inference.remote import RemotePricing, estimate_tokens
 from app.core.monitor.sampler import ResourceSampler
 from app.core.monitor.simulator import ScenarioTrace, Simulator, resolve_scenario
 from app.router import complexity
+from app.router.breaker import CircuitBreaker
 from app.router.decision import decide
 from app.router.executor import Executor, Outcome
+from app.router.quota import QuotaLedger
 from app.router.schemas import (
     DecisionLogEntry,
     HealthResponse,
@@ -45,13 +47,16 @@ def _scenarios_dir(settings: Settings):
     return (REPO_ROOT / settings.simulator.scenario_file).parent
 
 
-def _build_sampler(settings: Settings, gateway: GatewayClient) -> ResourceSampler:
+def _load_pricing(settings: Settings) -> RemotePricing:
+    path = REPO_ROOT / settings.gateway.pricing_file
+    if not path.is_file():
+        log.warning("pricing file %s missing; using built-in remote-tier defaults", path)
+        return RemotePricing()
+    return RemotePricing.from_yaml(path)
+
+
+def _build_sampler(settings: Settings, gateway: GatewayClient, quota: QuotaLedger) -> ResourceSampler:
     sim_cfg = settings.simulator
-    pricing_path = REPO_ROOT / settings.gateway.pricing_file
-    daily_quota = 0.0
-    if pricing_path.is_file():
-        pricing = yaml.safe_load(pricing_path.read_text(encoding="utf-8")) or {}
-        daily_quota = float(pricing.get("quota", {}).get("daily_limit", 0))
     simulator = Simulator(loop=sim_cfg.loop)
     if sim_cfg.mode == "scenario":
         try:
@@ -61,7 +66,7 @@ def _build_sampler(settings: Settings, gateway: GatewayClient) -> ResourceSample
             log.warning("simulator falling back to live mode: %s", exc)
     return ResourceSampler(
         simulator, gateway, live_bandwidth_kbps=sim_cfg.live_bandwidth_kbps,
-        live_quota_remaining=daily_quota, interval_s=sim_cfg.sample_interval_s,
+        live_quota_remaining=quota.remaining, interval_s=sim_cfg.sample_interval_s,
     )
 
 
@@ -76,7 +81,10 @@ async def lifespan(app: FastAPI):
         temperature=gw.temperature,
     )
     get_ops_conn().close()  # applies schema on startup
-    app.state.sampler = _build_sampler(settings, app.state.gateway)
+    app.state.pricing = _load_pricing(settings)
+    app.state.quota = QuotaLedger(app.state.pricing.daily_limit, settings.router.quota_unit)
+    app.state.breaker = CircuitBreaker(settings.router.breaker)
+    app.state.sampler = _build_sampler(settings, app.state.gateway, app.state.quota)
     app.state.cache = ExactCache(
         max_entries=settings.cache.max_entries, ttl_s=settings.cache.ttl_hours * 3600,
         index_version=settings.cache.index_version,
@@ -85,7 +93,10 @@ async def lifespan(app: FastAPI):
         REPO_ROOT / settings.router.complexity.model_path, settings.router.complexity.hint_weight
     )
     log.info("complexity scorer: %s", app.state.complexity.source)
-    app.state.executor = Executor(app.state.gateway, app.state.cache, settings.router)
+    app.state.executor = Executor(
+        app.state.gateway, app.state.cache, settings.router,
+        pricing=app.state.pricing, breaker=app.state.breaker, quota=app.state.quota,
+    )
     await app.state.sampler.start()
     yield
     await app.state.sampler.stop()
@@ -99,7 +110,8 @@ app = FastAPI(title="AI Request Router", version=SERVICE_VERSION, lifespan=lifes
 async def health() -> JSONResponse:
     gateway = app.state.gateway
     tiers = {tier: await gateway.health(tier) for tier in ("local", "remote")}
-    components = {"ops_db": "ok", **{f"{t}_tier": "ok" if up else "down" for t, up in tiers.items()}}
+    components = {"ops_db": "ok", **{f"{t}_tier": "ok" if up else "down" for t, up in tiers.items()},
+                  "remote_breaker": app.state.breaker.state}
     # A tier being down is degraded, not down: the router can still serve cache / offline fallback.
     status = "ok" if all(tiers.values()) else "degraded"
     body = HealthResponse(status=status, components=components, version=SERVICE_VERSION)
@@ -119,13 +131,15 @@ async def route(req: RouteRequest) -> JSONResponse:
     snap = app.state.sampler.latest
     comp = app.state.complexity.score(req.query, req.complexity_hint)
     hit = app.state.cache.lookup(req.query, req.user_scope, req.messages)
-    decision = decide(comp, snap, settings.router, hit, req.max_tokens)
+    prompt = " ".join(m.get("content", "") for m in req.messages) if req.messages else req.query
+    remote = app.state.executor.remote_context(estimate_tokens(prompt))
+    decision = decide(comp, snap, settings.router, hit, req.max_tokens, remote=remote)
     decision_ms = round((time.perf_counter() - start) * 1000, 2)
 
     if req.dry_run:  # decide only (used by the eval)
         outcome = Outcome(decision, "", decision.reasoning)
     else:
-        outcome = await app.state.executor.run(req, comp, snap, decision)
+        outcome = await app.state.executor.run(req, comp, snap, decision, remote)
 
     final = outcome.decision
     body = RouteResponse(
@@ -133,7 +147,8 @@ async def route(req: RouteRequest) -> JSONResponse:
         routed_to=final.path,
         reasoning=outcome.reasoning,
         latency_ms=int((time.perf_counter() - start) * 1000),
-        estimated_cost=0.0,  # every M3 path is free; cloud_api pricing lands in M5
+        # INR: charged price after a real call, the metered estimate on a dry run; 0 off-remote.
+        estimated_cost=outcome.cost if not req.dry_run else (final.chosen.price if final.chosen else 0.0),
         response=outcome.response,
         meta=RouteMeta(
             complexity=comp.label,

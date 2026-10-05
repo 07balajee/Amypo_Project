@@ -1,9 +1,10 @@
 """Decision engine (CLAUDE.md §7): pick cache | local_model | cloud_api | offline_fallback.
 
 Pure function of (complexity, snapshot, cache hit, config): no I/O, so it is cheap (< 20 ms p95)
-and table-testable. M3 scope: cache, local_model and offline_fallback. The cloud_api candidate
-(bandwidth/quota/breaker feasibility, price x scarcity), hysteresis and the retrieval-backed
-fallback quality land in M5 without changing this interface.
+and table-testable. cloud_api is considered when the caller passes a RemoteContext (pricing,
+breaker state, prompt size); its cost is the metered price x scarcity, where
+scarcity = 1 + k * (1 - quota_remaining / daily_limit). Hysteresis and the retrieval-backed
+fallback quality land later in M5 without changing this interface.
 
     required  = REQUIRED[complexity]
     cache hit with quality >= required            -> cache
@@ -19,6 +20,7 @@ from dataclasses import asdict, dataclass
 
 from app.core.cache.exact import CacheHit
 from app.core.config import RouterConfig
+from app.core.inference.remote import RemotePricing
 from app.core.monitor.snapshot import Snapshot
 from app.router.complexity import ComplexityResult
 
@@ -36,6 +38,7 @@ class Candidate:
     cost: float
     latency_s: float
     score: float = 0.0
+    price: float = 0.0  # metered INR estimate (cloud_api); `cost` adds the scarcity factor
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -55,6 +58,18 @@ class Decision:
         return next((c for c in self.candidates if c.path == self.path), None)
 
 
+@dataclass(frozen=True)
+class RemoteContext:
+    """What the decision needs to consider cloud_api, read by the caller at decision time."""
+    pricing: RemotePricing
+    breaker_state: str        # "closed" | "half_open" | "open (...)" (CircuitBreaker.describe())
+    prompt_tokens: int        # estimated input tokens of this request
+
+    @property
+    def breaker_open(self) -> bool:
+        return self.breaker_state.startswith("open")
+
+
 def local_feasibility(snap: Snapshot, cfg: RouterConfig) -> tuple[bool, str]:
     th = cfg.thresholds
     checks = [
@@ -69,6 +84,40 @@ def local_feasibility(snap: Snapshot, cfg: RouterConfig) -> tuple[bool, str]:
     if failed:
         return False, "; ".join(failed)
     return True, ", ".join(f"{value} {good} {limit}" for _, value, good, _, limit in checks)
+
+
+def remote_feasibility(snap: Snapshot, cfg: RouterConfig, remote: RemoteContext,
+                       complexity: str) -> tuple[bool, str]:
+    th = cfg.thresholds
+    limit = remote.pricing.daily_limit
+    quota = snap.api_quota_remaining
+    bw_ok = snap.bandwidth_kbps >= th.remote_min_bw_kbps
+    bw = (f"bandwidth {snap.bandwidth_kbps:.0f} kbps {'>=' if bw_ok else '<'} "
+          f"{th.remote_min_bw_kbps} kbps floor")
+    failed = [] if bw_ok else [bw]
+    if quota <= 0:
+        failed.append(f"quota exhausted (0 of {limit:.0f} {remote.pricing.quota_unit} left)")
+    elif complexity != "high" and limit > 0 and quota / limit * 100 < cfg.quota_reserve_pct:
+        failed.append(f"quota {quota:.0f}/{limit:.0f} ({quota / limit:.0%}) < "
+                      f"{cfg.quota_reserve_pct:.0f}% reserve kept for high complexity")
+    if remote.breaker_open:
+        failed.append(f"breaker {remote.breaker_state}")
+    if failed:
+        return False, "; ".join(failed)
+    return True, f"{bw}, quota {quota:.0f}/{limit:.0f}, breaker {remote.breaker_state}"
+
+
+def scarcity(snap: Snapshot, cfg: RouterConfig, daily_limit: float) -> float:
+    if daily_limit <= 0:
+        return 1.0 + cfg.scarcity_k
+    left = min(max(snap.api_quota_remaining / daily_limit, 0.0), 1.0)
+    return 1.0 + cfg.scarcity_k * (1.0 - left)
+
+
+def remote_latency_s(snap: Snapshot, remote: RemoteContext, out_tokens: int) -> float:
+    """Simulated network round trip + generation, behind whatever is already queued remotely."""
+    per_request = out_tokens / max(snap.remote_tps, 0.1)
+    return remote.pricing.rtt_s(snap.bandwidth_kbps) + (snap.remote_queue + 1) * per_request
 
 
 def local_latency_s(snap: Snapshot, cfg: RouterConfig, out_tokens: int) -> float:
@@ -89,6 +138,7 @@ def decide(
     hit: CacheHit | None,
     max_tokens: int,
     exclude: frozenset[str] = frozenset(),
+    remote: RemoteContext | None = None,
 ) -> Decision:
     required = getattr(cfg.required, comp.label)
     head = f"complexity {comp.label} (p={comp.prob:.2f}) needs quality >= {required}."
@@ -120,11 +170,28 @@ def decide(
         else:
             infeasible["local_model"] = why
             notes.append(f"local_model: infeasible ({why}).")
-    infeasible["cloud_api"] = "remote tier not wired yet (M5)"
+    if "cloud_api" in exclude:
+        infeasible["cloud_api"] = "excluded after failure"
+    elif remote is None:
+        infeasible["cloud_api"] = "remote tier not configured"
+    else:
+        ok, why = remote_feasibility(snap, cfg, remote, comp.label)
+        if ok:
+            price = remote.pricing.price(remote.prompt_tokens, max_tokens)
+            factor = scarcity(snap, cfg, remote.pricing.daily_limit)
+            lat = remote_latency_s(snap, remote, max_tokens)
+            raw.append(Candidate("cloud_api", getattr(cfg.quality.remote, comp.label),
+                                 round(price * factor, 4), lat, price=price))
+            notes.append(f"cloud_api: feasible ({why}); quality {raw[-1].quality}, est. {lat:.1f} s, "
+                         f"cost {price:.2f} {remote.pricing.currency} x scarcity {factor:.2f} "
+                         f"= {raw[-1].cost:.2f}.")
+        else:
+            infeasible["cloud_api"] = why
+            notes.append(f"cloud_api: infeasible ({why}).")
     raw.append(Candidate("offline_fallback", OFFLINE_QUALITY, 0.0, OFFLINE_LATENCY_S))
 
-    cands = tuple(Candidate(c.path, c.quality, c.cost, c.latency_s, round(_score(c, required, cfg), 3))
-                  for c in raw)
+    cands = tuple(Candidate(c.path, c.quality, c.cost, c.latency_s,
+                            round(_score(c, required, cfg), 3), c.price) for c in raw)
     ok = [c for c in cands if c.quality >= required]
     if not ok:
         top = max(c.quality for c in cands)
