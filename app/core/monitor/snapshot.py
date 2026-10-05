@@ -27,6 +27,9 @@ class Snapshot:
     remote_tps: float = 0.0
     scenario: str | None = None
     t_sec: float | None = None
+    # Hysteresis-smoothed ok flags for ram_available_mb / cpu_load_pct / bandwidth_kbps
+    # (monitor/hysteresis.py). None = no smoothing: the decision compares raw readings.
+    feasible: dict[str, bool] | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)

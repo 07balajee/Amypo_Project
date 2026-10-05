@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 import psutil
 
 from app.core.inference.client import GatewayClient
+from app.core.monitor.hysteresis import Hysteresis
 from app.core.monitor.simulator import Simulator
 from app.core.monitor.snapshot import Snapshot
 
@@ -29,12 +30,15 @@ class ResourceSampler:
         live_bandwidth_kbps: float,
         live_quota_remaining: float | Callable[[], float],
         interval_s: float = 1.0,
+        hysteresis: Hysteresis | None = None,
     ) -> None:
         self.simulator = simulator
         self._gateway = gateway
         self._live_bandwidth = live_bandwidth_kbps
         self._live_quota = live_quota_remaining
         self._interval = interval_s
+        self._hysteresis = hysteresis
+        self._sim_revision = simulator.revision
         self._latest: Snapshot | None = None
         self._task: asyncio.Task | None = None
         psutil.cpu_percent(interval=None)  # first call primes the counter and returns 0
@@ -53,6 +57,12 @@ class ResourceSampler:
             "api_quota_remaining": self._live_quota() if callable(self._live_quota) else self._live_quota,
         }
         values, source = self.simulator.apply(live)
+        feasible = None
+        if self._hysteresis is not None:
+            if self.simulator.revision != self._sim_revision:  # step change: nothing to smooth
+                self._sim_revision = self.simulator.revision
+                self._hysteresis.reset()
+            feasible = self._hysteresis.update(values)
         local_q, remote_q = await asyncio.gather(
             self._gateway.queue_depth("local"), self._gateway.queue_depth("remote"))
         t = self.simulator.t_sec()
@@ -69,6 +79,7 @@ class ResourceSampler:
             remote_tps=round(self._gateway.tokens_per_second("remote"), 2),
             scenario=self.simulator.scenario,
             t_sec=None if t is None else round(t, 2),
+            feasible=feasible,
         )
         return self._latest
 

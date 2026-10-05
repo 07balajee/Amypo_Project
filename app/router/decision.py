@@ -3,8 +3,10 @@
 Pure function of (complexity, snapshot, cache hit, config): no I/O, so it is cheap (< 20 ms p95)
 and table-testable. cloud_api is considered when the caller passes a RemoteContext (pricing,
 breaker state, prompt size); its cost is the metered price x scarcity, where
-scarcity = 1 + k * (1 - quota_remaining / daily_limit). Hysteresis and the retrieval-backed
-fallback quality land later in M5 without changing this interface.
+scarcity = 1 + k * (1 - quota_remaining / daily_limit). RAM / CPU / bandwidth feasibility uses the
+hysteresis flags the sampler put in the snapshot when present (raw comparison otherwise), and says so
+when a flag is holding a state the raw reading disagrees with. The retrieval-backed fallback quality
+lands later in M5 without changing this interface.
 
     required  = REQUIRED[complexity]
     cache hit with quality >= required            -> cache
@@ -70,20 +72,41 @@ class RemoteContext:
         return self.breaker_state.startswith("open")
 
 
+def _check(snap: Snapshot, cfg: RouterConfig, field: str, raw_ok: bool, text: str, threshold: float,
+           floor: bool, unit: str) -> tuple[bool, str]:
+    """Apply the snapshot's hysteresis flag for `field`; explain when it overrides the raw reading."""
+    flag = snap.feasible.get(field) if snap.feasible else None
+    if flag is None or flag == raw_ok:
+        return raw_ok, text
+    m = cfg.hysteresis.margin_pct / 100
+    n = cfg.hysteresis.samples
+    if flag:  # still feasible although the raw reading is past the threshold
+        edge = threshold * (1 - m) if floor else threshold * (1 + m)
+        when = f"{'below' if floor else 'at/above'} {edge:g}{unit}"
+        return True, f"{text}, held feasible by hysteresis (flips after {n} samples {when})"
+    edge = threshold * (1 + m) if floor else threshold * (1 - m)
+    when = f"{'at/above' if floor else 'below'} {edge:g}{unit}"
+    return False, f"{text}, held infeasible by hysteresis (recovers after {n} samples {when})"
+
+
 def local_feasibility(snap: Snapshot, cfg: RouterConfig) -> tuple[bool, str]:
     th = cfg.thresholds
+    ram_raw = snap.ram_available_mb >= th.local_min_ram_mb
+    cpu_raw = snap.cpu_load_pct < th.local_max_cpu_pct
+    queue_ok = snap.local_queue < th.local_max_queue
     checks = [
-        (snap.ram_available_mb >= th.local_min_ram_mb,
-         f"RAM {snap.ram_available_mb:.0f} MB", ">=", "<", f"{th.local_min_ram_mb} MB floor"),
-        (snap.cpu_load_pct < th.local_max_cpu_pct,
-         f"CPU {snap.cpu_load_pct:.0f}%", "<", ">=", f"{th.local_max_cpu_pct}% ceiling"),
-        (snap.local_queue < th.local_max_queue,
-         f"queue {snap.local_queue}", "<", ">=", f"{th.local_max_queue} max"),
+        _check(snap, cfg, "ram_available_mb", ram_raw,
+               f"RAM {snap.ram_available_mb:.0f} MB {'>=' if ram_raw else '<'} "
+               f"{th.local_min_ram_mb} MB floor", th.local_min_ram_mb, True, " MB"),
+        _check(snap, cfg, "cpu_load_pct", cpu_raw,
+               f"CPU {snap.cpu_load_pct:.0f}% {'<' if cpu_raw else '>='} "
+               f"{th.local_max_cpu_pct}% ceiling", th.local_max_cpu_pct, False, "%"),
+        (queue_ok, f"queue {snap.local_queue} {'<' if queue_ok else '>='} {th.local_max_queue} max"),
     ]
-    failed = [f"{value} {bad} {limit}" for ok, value, _, bad, limit in checks if not ok]
+    failed = [text for ok, text in checks if not ok]
     if failed:
         return False, "; ".join(failed)
-    return True, ", ".join(f"{value} {good} {limit}" for _, value, good, _, limit in checks)
+    return True, ", ".join(text for _, text in checks)
 
 
 def remote_feasibility(snap: Snapshot, cfg: RouterConfig, remote: RemoteContext,
@@ -91,9 +114,10 @@ def remote_feasibility(snap: Snapshot, cfg: RouterConfig, remote: RemoteContext,
     th = cfg.thresholds
     limit = remote.pricing.daily_limit
     quota = snap.api_quota_remaining
-    bw_ok = snap.bandwidth_kbps >= th.remote_min_bw_kbps
-    bw = (f"bandwidth {snap.bandwidth_kbps:.0f} kbps {'>=' if bw_ok else '<'} "
-          f"{th.remote_min_bw_kbps} kbps floor")
+    bw_raw = snap.bandwidth_kbps >= th.remote_min_bw_kbps
+    bw_ok, bw = _check(snap, cfg, "bandwidth_kbps", bw_raw,
+                       f"bandwidth {snap.bandwidth_kbps:.0f} kbps {'>=' if bw_raw else '<'} "
+                       f"{th.remote_min_bw_kbps} kbps floor", th.remote_min_bw_kbps, True, " kbps")
     failed = [] if bw_ok else [bw]
     if quota <= 0:
         failed.append(f"quota exhausted (0 of {limit:.0f} {remote.pricing.quota_unit} left)")

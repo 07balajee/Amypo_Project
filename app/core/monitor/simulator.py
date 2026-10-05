@@ -79,6 +79,7 @@ class Simulator:
         self._started = 0.0
         self._pinned_t: float | None = None
         self._overrides: dict[str, float] = {}
+        self.revision = 0  # bumped on every deliberate change (the sampler resets hysteresis)
 
     @property
     def mode(self) -> Mode:
@@ -91,12 +92,14 @@ class Simulator:
         return self._trace.name if self._trace else None
 
     def set_live(self) -> None:
+        self.revision += 1
         self._trace = None
         self._pinned_t = None
         self._overrides.clear()
 
     def set_scenario(self, trace: ScenarioTrace, t_sec: float | None = None) -> None:
         """Replay `trace` from t=0 on the clock, or hold it at `t_sec` (used by the evaluation)."""
+        self.revision += 1
         self._trace = trace
         self._started = self._clock()
         self._pinned_t = t_sec
@@ -106,6 +109,8 @@ class Simulator:
         for key, value in fields.items():
             if key not in FIELDS:
                 raise ValueError(f"unknown resource field {key!r}")
+        self.revision += 1
+        for key, value in fields.items():
             if value is not None:
                 self._overrides[key] = float(value)
 

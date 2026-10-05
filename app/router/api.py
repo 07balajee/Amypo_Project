@@ -3,7 +3,8 @@
 
 Per request: latest Snapshot -> complexity -> cache lookup -> decide() -> Executor -> route_log.
 cloud_api is the simulated remote tier (ADR-1): priced and rationed from gateway.pricing_file, with a
-persisted daily quota ledger and a circuit breaker. Semantic cache and hysteresis land later in M5.
+persisted daily quota ledger and a circuit breaker. RAM / CPU / bandwidth feasibility is smoothed
+by hysteresis in the sampler. The semantic cache lands later in M5.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from app.core.config import REPO_ROOT, Settings, get_settings
 from app.core.db.conn import get_ops_conn
 from app.core.inference.client import GatewayClient, build_gateway_client
 from app.core.inference.remote import RemotePricing, estimate_tokens
+from app.core.monitor.hysteresis import Hysteresis
 from app.core.monitor.sampler import ResourceSampler
 from app.core.monitor.simulator import ScenarioTrace, Simulator, resolve_scenario
 from app.router import complexity
@@ -67,6 +69,7 @@ def _build_sampler(settings: Settings, gateway: GatewayClient, quota: QuotaLedge
     return ResourceSampler(
         simulator, gateway, live_bandwidth_kbps=sim_cfg.live_bandwidth_kbps,
         live_quota_remaining=quota.remaining, interval_s=sim_cfg.sample_interval_s,
+        hysteresis=Hysteresis(settings.router.thresholds, settings.router.hysteresis),
     )
 
 
