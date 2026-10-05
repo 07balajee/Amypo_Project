@@ -60,6 +60,11 @@ class Timeouts(BaseModel):
     local_min_s: float = 10.0   # ... floored: covers prompt processing + a cold (paged-out) model
 
 
+class ComplexityConfig(BaseModel):
+    model_path: str = "data/models/complexity.joblib"  # relative to the repo root; built in Docker
+    hint_weight: float = 0.6   # p_final = w * onehot(hint) + (1 - w) * p_model (CLAUDE.md §7)
+
+
 class RouterConfig(BaseModel):
     thresholds: Thresholds = Thresholds()
     weights: Weights = Weights()
@@ -70,6 +75,7 @@ class RouterConfig(BaseModel):
     concurrency: Concurrency = Concurrency()
     timeouts: Timeouts = Timeouts()
     quota_unit: str = "requests"
+    complexity: ComplexityConfig = ComplexityConfig()
 
 
 class CacheConfig(BaseModel):

@@ -81,6 +81,10 @@ async def lifespan(app: FastAPI):
         max_entries=settings.cache.max_entries, ttl_s=settings.cache.ttl_hours * 3600,
         index_version=settings.cache.index_version,
     )
+    app.state.complexity = complexity.load_or_train(
+        REPO_ROOT / settings.router.complexity.model_path, settings.router.complexity.hint_weight
+    )
+    log.info("complexity scorer: %s", app.state.complexity.source)
     app.state.executor = Executor(app.state.gateway, app.state.cache, settings.router)
     await app.state.sampler.start()
     yield
@@ -113,7 +117,7 @@ async def route(req: RouteRequest) -> JSONResponse:
     start = time.perf_counter()
 
     snap = app.state.sampler.latest
-    comp = complexity.score(req.query, req.complexity_hint)
+    comp = app.state.complexity.score(req.query, req.complexity_hint)
     hit = app.state.cache.lookup(req.query, req.user_scope, req.messages)
     decision = decide(comp, snap, settings.router, hit, req.max_tokens)
     decision_ms = round((time.perf_counter() - start) * 1000, 2)
