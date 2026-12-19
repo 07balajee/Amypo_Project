@@ -143,3 +143,24 @@ def test_remote_call_is_recorded_in_the_quota_ledger(router_client):
 
 def test_health_reports_breaker_state(router_client):
     assert router_client.get("/api/v1/health").json()["components"]["remote_breaker"] == "closed"
+
+
+def test_semantic_cache_serves_paraphrase(router_client, monkeypatch):
+    # HashEmbedder gives ~0.72+ on close paraphrases (lower than Qwen3-Embedding's 0.92).
+    router_client.app.state.cache.semantic.threshold = 0.65
+    simulate(router_client, mode="scenario", scenario_file="steady", t_sec=30)
+    first = route(router_client, "s-sem-1", query="Explain how binary search works")
+    assert first["routed_to"] == "local_model"
+    again = route(router_client, "s-sem-2", query="Can you explain how binary search works?")
+    assert again["routed_to"] == "cache"
+    assert again["meta"]["cache_level"] == "semantic"
+    assert again["response"] == first["response"]
+
+
+def test_offline_fallback_returns_cited_faq_when_models_down(router_client):
+    simulate(router_client, mode="manual", ram_available_mb=500, bandwidth_kbps=10)
+    body = route(router_client, "s-fb-1", query="How much is the tuition fee per semester?")
+    assert body["routed_to"] == "offline_fallback"
+    assert "65,000" in body["response"]
+    assert "[faq#" in body["response"]
+    assert body["estimated_cost"] == 0.0

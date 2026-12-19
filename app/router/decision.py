@@ -126,6 +126,8 @@ def remote_feasibility(snap: Snapshot, cfg: RouterConfig, remote: RemoteContext,
                       f"{cfg.quota_reserve_pct:.0f}% reserve kept for high complexity")
     if remote.breaker_open:
         failed.append(f"breaker {remote.breaker_state}")
+    if snap.remote_queue >= th.remote_max_queue:
+        failed.append(f"queue {snap.remote_queue} >= {th.remote_max_queue} max")
     if failed:
         return False, "; ".join(failed)
     return True, f"{bw}, quota {quota:.0f}/{limit:.0f}, breaker {remote.breaker_state}"
@@ -163,6 +165,7 @@ def decide(
     max_tokens: int,
     exclude: frozenset[str] = frozenset(),
     remote: RemoteContext | None = None,
+    fallback_quality: int = OFFLINE_QUALITY,
 ) -> Decision:
     required = getattr(cfg.required, comp.label)
     head = f"complexity {comp.label} (p={comp.prob:.2f}) needs quality >= {required}."
@@ -212,7 +215,7 @@ def decide(
         else:
             infeasible["cloud_api"] = why
             notes.append(f"cloud_api: infeasible ({why}).")
-    raw.append(Candidate("offline_fallback", OFFLINE_QUALITY, 0.0, OFFLINE_LATENCY_S))
+    raw.append(Candidate("offline_fallback", fallback_quality, 0.0, OFFLINE_LATENCY_S))
 
     cands = tuple(Candidate(c.path, c.quality, c.cost, c.latency_s,
                             round(_score(c, required, cfg), 3), c.price) for c in raw)

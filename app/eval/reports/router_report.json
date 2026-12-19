@@ -1,0 +1,48 @@
+{
+  "total_scenarios": 500,
+  "routing_accuracy": 0.948,
+  "length_baseline_accuracy": 0.716,
+  "confusion_matrix": {
+    "local_model": {
+      "local_model": 320,
+      "cloud_api": 13,
+      "offline_fallback": 0
+    },
+    "cloud_api": {
+      "local_model": 13,
+      "cloud_api": 129,
+      "offline_fallback": 0
+    },
+    "offline_fallback": {
+      "local_model": 0,
+      "cloud_api": 0,
+      "offline_fallback": 25
+    }
+  },
+  "cost_inr": {
+    "router": 37.07,
+    "always_cloud": 129.72,
+    "always_local": 0.0,
+    "reduction_vs_cloud_pct": 71.42
+  },
+  "latency_s": {
+    "router_p50": 8.533,
+    "router_p95": 17.223,
+    "always_cloud_p50": 17.222,
+    "always_local_p50": 8.533
+  },
+  "flapping": {
+    "router_flips": 0,
+    "raw_threshold_flips": 14
+  },
+  "cache_repeats": {
+    "total": 15,
+    "hits": 14,
+    "hit_rate": 0.9333,
+    "levels": {
+      "exact": 8,
+      "semantic": 6,
+      "miss": 1
+    }
+  }
+}

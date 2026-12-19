@@ -22,16 +22,19 @@ quota-ledger entry. Timeouts and unreachable-tier errors count against the circu
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+import inspect
+from dataclasses import dataclass, replace
 
 from app.core.cache.exact import ExactCache
+from app.core.cache.semantic import ResponseCache
 from app.core.config import RouterConfig
 from app.core.inference.client import GatewayClient, GatewayError
 from app.core.inference.remote import RemotePricing
 from app.core.monitor.snapshot import Snapshot
 from app.router.breaker import CircuitBreaker
 from app.router.complexity import ComplexityResult
-from app.router.decision import Decision, RemoteContext, decide
+from app.router.decision import OFFLINE_QUALITY, Decision, RemoteContext, decide
+from app.router.fallback import OfflineFallback
 from app.router.quota import QuotaLedger
 from app.router.schemas import RouteRequest
 
@@ -56,16 +59,49 @@ def local_timeout_s(max_tokens: int, local_tps: float, cfg: RouterConfig) -> flo
 
 
 class Executor:
-    def __init__(self, gateway: GatewayClient, cache: ExactCache, cfg: RouterConfig,
+    def __init__(self, gateway: GatewayClient, cache: ExactCache | ResponseCache, cfg: RouterConfig,
                  pricing: RemotePricing | None = None, breaker: CircuitBreaker | None = None,
-                 quota: QuotaLedger | None = None) -> None:
+                 quota: QuotaLedger | None = None,
+                 fallback: OfflineFallback | None = None) -> None:
         self._gateway = gateway
         self._cache = cache
         self._cfg = cfg
         self._pricing = pricing
         self._breaker = breaker
         self._quota = quota
+        self._fallback = fallback
         self._local_slots = asyncio.Semaphore(cfg.concurrency.local)
+        self._remote_slots = asyncio.Semaphore(cfg.concurrency.remote)
+        self._inflight_local = 0
+        self._inflight_remote = 0
+
+    @property
+    def inflight_local(self) -> int:
+        return self._inflight_local
+
+    @property
+    def inflight_remote(self) -> int:
+        return self._inflight_remote
+
+    def overlay_snapshot(self, snap: Snapshot) -> Snapshot:
+        """Overlay real-time in-process inflight counts onto the 1s-sampled Snapshot."""
+        return replace(
+            snap,
+            local_queue=max(snap.local_queue, self._inflight_local),
+            remote_queue=max(snap.remote_queue, self._inflight_remote),
+        )
+
+    def fallback_quality(self, req: RouteRequest) -> int:
+        if self._fallback is not None and not req.messages and self._fallback.lookup(req.query) is not None:
+            return 1
+        return OFFLINE_QUALITY
+
+    async def _cache_store(self, query: str, scope: str, tier: str, response: str, quality: int,
+                           messages: list[dict[str, str]] | None) -> str | None:
+        res = self._cache.store(query, scope, tier, response, quality, messages)
+        if inspect.isawaitable(res):
+            return await res
+        return res
 
     def remote_context(self, prompt_tokens: int) -> RemoteContext | None:
         """Current view of the remote tier for decide(); None when it isn't configured."""
@@ -80,16 +116,21 @@ class Executor:
         except GatewayError as exc:
             # One re-plan, without the failed path, against the breaker's state as of now.
             failed = {d.path}
+            snap_now = self.overlay_snapshot(snap)
             remote2 = self.remote_context(remote.prompt_tokens) if remote else None
-            d2 = decide(comp, snap, self._cfg, None, req.max_tokens, frozenset(failed), remote2)
+            fb_q = self.fallback_quality(req)
+            d2 = decide(comp, snap_now, self._cfg, None, req.max_tokens, frozenset(failed), remote2,
+                        fallback_quality=fb_q)
             reasoning = f"{d.reasoning} | {d.path} failed ({exc.kind}: {exc}); re-plan: {d2.reasoning}"
             try:
-                out = await self._attempt(req, comp, snap, d2)
+                out = await self._attempt(req, comp, snap_now, d2)
             except GatewayError as exc2:  # no second re-plan: end at the fallback, which can't fail
                 failed.add(d2.path)
-                d3 = decide(comp, snap, self._cfg, None, req.max_tokens, frozenset(failed), remote2)
+                d3 = decide(comp, snap_now, self._cfg, None, req.max_tokens, frozenset(failed), remote2,
+                            fallback_quality=fb_q)
                 reasoning += f" | {d2.path} failed too ({exc2.kind}) -> {d3.path}."
-                return Outcome(d3, OFFLINE_MESSAGE, reasoning, replanned=True)
+                out3 = await self._attempt(req, comp, snap_now, d3)
+                return Outcome(d3, out3.response, reasoning, replanned=True)
             return Outcome(d2, out.response, reasoning, out.tokens_in, out.tokens_out, True,
                            out.cached_key, out.cost)
 
@@ -101,21 +142,28 @@ class Executor:
             return await self._local(req, snap, d)
         if d.path == "cloud_api":
             return await self._remote(req, snap, d)
+        if self._fallback is not None and not req.messages:
+            hit = self._fallback.lookup(req.query)
+            if hit is not None:
+                return Outcome(d, hit.formatted(), d.reasoning)
         return Outcome(d, OFFLINE_MESSAGE, d.reasoning)
 
     async def _local(self, req: RouteRequest, snap: Snapshot, d: Decision) -> Outcome:
         messages = req.messages or [{"role": "user", "content": req.query}]
         timeout = local_timeout_s(req.max_tokens, snap.local_tps, self._cfg)
+        self._inflight_local += 1
         try:
             async with asyncio.timeout(timeout):
                 async with self._local_slots:
                     result = await self._gateway.generate("local", messages, req.max_tokens, timeout_s=timeout)
         except TimeoutError as exc:
             raise GatewayError("local", "timeout", f"no result within {timeout:.1f} s") from exc
+        finally:
+            self._inflight_local -= 1
         key = None
         if not result.truncated:  # admission: only complete outputs (CLAUDE.md §7)
             quality = d.chosen.quality if d.chosen else 0
-            key = self._cache.store(req.query, req.user_scope, "local", result.text, quality, req.messages)
+            key = await self._cache_store(req.query, req.user_scope, "local", result.text, quality, req.messages)
         return Outcome(d, result.text, d.reasoning, result.tokens_in, result.tokens_out, cached_key=key)
 
     async def _remote(self, req: RouteRequest, snap: Snapshot, d: Decision) -> Outcome:
@@ -126,11 +174,13 @@ class Executor:
         messages = req.messages or [{"role": "user", "content": req.query}]
         timeout = self._cfg.timeouts.remote_s
         rtt = self._pricing.rtt_s(snap.bandwidth_kbps)
+        self._inflight_remote += 1
         try:
             async with asyncio.timeout(timeout):
-                await asyncio.sleep(rtt)  # simulated network round trip (ADR-1)
-                result = await self._gateway.generate(
-                    "remote", messages, req.max_tokens, timeout_s=max(timeout - rtt, 0.1))
+                async with self._remote_slots:
+                    await asyncio.sleep(rtt)  # simulated network round trip (ADR-1)
+                    result = await self._gateway.generate(
+                        "remote", messages, req.max_tokens, timeout_s=max(timeout - rtt, 0.1))
         except TimeoutError as exc:
             self._breaker.record_failure()
             raise GatewayError("remote", "timeout", f"no result within {timeout:.1f} s") from exc
@@ -140,6 +190,8 @@ class Executor:
             else:
                 self._breaker.release_trial()
             raise
+        finally:
+            self._inflight_remote -= 1
         self._breaker.record_success()
         cost = self._pricing.price(result.tokens_in, result.tokens_out)
         if self._quota is not None:
@@ -147,7 +199,7 @@ class Executor:
         key = None
         if not result.truncated:
             quality = d.chosen.quality if d.chosen else 0
-            key = self._cache.store(req.query, req.user_scope, "remote", result.text, quality,
-                                    req.messages)
+            key = await self._cache_store(req.query, req.user_scope, "remote", result.text, quality,
+                                          req.messages)
         return Outcome(d, result.text, d.reasoning, result.tokens_in, result.tokens_out,
                        cached_key=key, cost=cost)

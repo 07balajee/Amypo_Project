@@ -1,11 +1,11 @@
 router:
-  thresholds: { local_min_ram_mb: 1500, local_max_cpu_pct: 90, local_max_queue: 4, remote_min_bw_kbps: 64 }
+  thresholds: { local_min_ram_mb: 1500, local_max_cpu_pct: 90, local_max_queue: 4, remote_min_bw_kbps: 64, remote_max_queue: 2 }
   weights:    { cost: 1.0, latency: 0.15, quality: 5.0 }
   quality:    { local: {low: 3, medium: 2, high: 1}, remote: {low: 3, medium: 3, high: 3} }
   required:   { low: 1, medium: 2, high: 3 }
   hysteresis: { margin_pct: 10, samples: 3 }
   scarcity_k: 2.0
-  concurrency: { local: 2 }
+  concurrency: { local: 2, remote: 1 }
   timeouts:   { local_max_s: 25, local_min_s: 10, remote_s: 15 }  # local: clamp(2 x max_tokens / tps, min, max)
   quota_unit: requests        # requests | tokens; daily limit comes from gateway.pricing_file
   quota_reserve_pct: 20       # last 20% of the daily quota is kept for high-complexity requests

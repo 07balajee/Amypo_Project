@@ -31,8 +31,9 @@ class CacheEntry:
 @dataclass(frozen=True)
 class CacheHit:
     entry: CacheEntry
-    level: str  # "exact" (M5 adds "semantic")
+    level: str  # "exact" | "semantic"
     key: str
+    similarity: float | None = None
 
 
 class ExactCache:

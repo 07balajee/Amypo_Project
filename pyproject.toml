@@ -20,6 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 router = [
     "scikit-learn>=1.5",         # complexity classifier (M3/M5)
+    "rank-bm25>=0.2.2",          # offline fallback retrieval over FAQ + past queries (M5)
     # Embeddings come from the `embedding` llama.cpp container (app/core/embed.py): no torch here.
 ]
 qa = [

@@ -121,6 +121,7 @@ variable keeps the password out of your shell history. Loading is a full refresh
 | Router | `POST /api/v1/route` | Route and run an AI request |
 | Router | `GET /api/v1/resource-status` | Current RAM, CPU, bandwidth and quota |
 | Q&A | `POST /api/v1/ask` | Ask a question and get a cited answer |
+| Q&A | `POST /api/v1/admin/companies` | Staff-only incremental JD extraction & company upsert |
 | Both | `GET /api/v1/health` | Service health |
 
 The full spec is in [openapi.yaml](openapi.yaml).
@@ -140,5 +141,7 @@ tests/           unit, contract, scenario and adversarial tests
 
 ## Status
 
-Early stage: the service skeleton, API contracts, config and database schemas are done. Routing and
-answering logic is still stubbed.
+All core milestones (M0–M8) are implemented against the synthetic dataset and weight-free test harness:
+- **Router (PS1):** complexity classifier with hint blending, resource monitor + scenario simulator with hysteresis, exact + semantic cache, cost/latency/quality decision engine, remote-tier quota ledger + circuit breaker, single re-plan, and BM25 retrieval-backed offline fallback.
+- **Q&A (PS7):** two-stage intent classifier + follow-up rewriter, student/staff access control, parameterized SQL templates, deterministic placement eligibility/matching/skill-gap, incremental JD company addition (`POST /api/v1/admin/companies`), hybrid BM25 + Chroma RRF retrieval with injection quarantine, grounded citation verifier, and confidence gating.
+- **Dashboard & Eval:** Streamlit telemetry/simulator/chat UI and automated Router/Q&A evaluation runners (`app/eval/reports/`).

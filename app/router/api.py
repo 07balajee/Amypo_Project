@@ -8,6 +8,7 @@ by hysteresis in the sampler. The semantic cache lands later in M5.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -17,9 +18,11 @@ from datetime import UTC, datetime
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from app.core.cache.exact import ExactCache
+from app.core.cache.exact import CacheEntry, CacheHit, ExactCache
+from app.core.cache.semantic import ResponseCache, SemanticCache
 from app.core.config import REPO_ROOT, Settings, get_settings
 from app.core.db.conn import get_ops_conn
+from app.core.embed import build_embedder
 from app.core.inference.client import GatewayClient, build_gateway_client
 from app.core.inference.remote import RemotePricing, estimate_tokens
 from app.core.monitor.hysteresis import Hysteresis
@@ -27,8 +30,10 @@ from app.core.monitor.sampler import ResourceSampler
 from app.core.monitor.simulator import ScenarioTrace, Simulator, resolve_scenario
 from app.router import complexity
 from app.router.breaker import CircuitBreaker
+from app.router.coalesce import RequestCoalescer
 from app.router.decision import decide
 from app.router.executor import Executor, Outcome
+from app.router.fallback import OfflineFallback
 from app.router.quota import QuotaLedger
 from app.router.schemas import (
     DecisionLogEntry,
@@ -88,22 +93,41 @@ async def lifespan(app: FastAPI):
     app.state.quota = QuotaLedger(app.state.pricing.daily_limit, settings.router.quota_unit)
     app.state.breaker = CircuitBreaker(settings.router.breaker)
     app.state.sampler = _build_sampler(settings, app.state.gateway, app.state.quota)
-    app.state.cache = ExactCache(
+    app.state.embedder = build_embedder(
+        gw.use_mock, gw.embed_url, gw.embed_query_instruction
+    )
+    exact_cache = ExactCache(
         max_entries=settings.cache.max_entries, ttl_s=settings.cache.ttl_hours * 3600,
         index_version=settings.cache.index_version,
+    )
+    semantic_cache = SemanticCache(
+        app.state.embedder, threshold=settings.cache.semantic_threshold,
+        max_entries=settings.cache.max_entries, ttl_s=settings.cache.ttl_hours * 3600,
+        index_version=settings.cache.index_version,
+    )
+    app.state.cache = ResponseCache(exact_cache, semantic_cache)
+    app.state.coalescer = RequestCoalescer(
+        app.state.embedder, semantic_threshold=settings.cache.semantic_threshold
     )
     app.state.complexity = complexity.load_or_train(
         REPO_ROOT / settings.router.complexity.model_path, settings.router.complexity.hint_weight
     )
     log.info("complexity scorer: %s", app.state.complexity.source)
+    try:
+        app.state.fallback = OfflineFallback.from_adapter()
+    except Exception as exc:  # noqa: BLE001 - missing adapter data degrades to generic offline message
+        log.warning("offline fallback index unavailable (%s); using static message", exc)
+        app.state.fallback = None
     app.state.executor = Executor(
         app.state.gateway, app.state.cache, settings.router,
         pricing=app.state.pricing, breaker=app.state.breaker, quota=app.state.quota,
+        fallback=app.state.fallback,
     )
     await app.state.sampler.start()
     yield
     await app.state.sampler.stop()
     await app.state.gateway.aclose()
+    await app.state.embedder.aclose()
 
 
 app = FastAPI(title="AI Request Router", version=SERVICE_VERSION, lifespan=lifespan)
@@ -131,18 +155,59 @@ async def route(req: RouteRequest) -> JSONResponse:
     settings = app.state.settings
     start = time.perf_counter()
 
-    snap = app.state.sampler.latest
     comp = app.state.complexity.score(req.query, req.complexity_hint)
-    hit = app.state.cache.lookup(req.query, req.user_scope, req.messages)
+    hit = await app.state.cache.lookup(req.query, req.user_scope, req.messages)
+    required = getattr(settings.router.required, comp.label)
+
+    leader_entry = None
+    coalesced_outcome: Outcome | None = None
+    if hit is None and not req.dry_run and not req.messages:
+        entry, is_leader, match_level = await app.state.coalescer.acquire(
+            req.query, req.user_scope, req.max_tokens, required
+        )
+        if is_leader:
+            leader_entry = entry
+        else:
+            wait_s = settings.router.timeouts.local_max_s + settings.router.timeouts.remote_s
+            try:
+                shared = await asyncio.wait_for(asyncio.shield(entry.future), timeout=wait_s)
+            except TimeoutError:
+                shared = None
+            if isinstance(shared, Outcome) and shared.response:
+                if shared.decision.path == "offline_fallback":
+                    coalesced_outcome = shared
+                else:
+                    q = shared.decision.chosen.quality if shared.decision.chosen else required
+                    tier = "remote" if shared.decision.path == "cloud_api" else "local"
+                    hit = CacheHit(
+                        CacheEntry(shared.response, q, tier, time.time(), time.time() + 3600),
+                        match_level or "exact",
+                        shared.cached_key or entry.key,
+                    )
+
+    snap = app.state.executor.overlay_snapshot(app.state.sampler.latest)
     prompt = " ".join(m.get("content", "") for m in req.messages) if req.messages else req.query
     remote = app.state.executor.remote_context(estimate_tokens(prompt))
-    decision = decide(comp, snap, settings.router, hit, req.max_tokens, remote=remote)
+    fb_q = app.state.executor.fallback_quality(req)
+    decision = decide(comp, snap, settings.router, hit, req.max_tokens, remote=remote,
+                      fallback_quality=fb_q)
     decision_ms = round((time.perf_counter() - start) * 1000, 2)
 
-    if req.dry_run:  # decide only (used by the eval)
-        outcome = Outcome(decision, "", decision.reasoning)
-    else:
-        outcome = await app.state.executor.run(req, comp, snap, decision, remote)
+    outcome: Outcome | None = None
+    try:
+        if coalesced_outcome is not None:
+            outcome = Outcome(
+                coalesced_outcome.decision,
+                coalesced_outcome.response,
+                f"{coalesced_outcome.reasoning} (coalesced in-flight)",
+            )
+        elif req.dry_run:  # decide only (used by the eval)
+            outcome = Outcome(decision, "", decision.reasoning)
+        else:
+            outcome = await app.state.executor.run(req, comp, snap, decision, remote)
+    finally:
+        if leader_entry is not None:
+            app.state.coalescer.release(leader_entry, outcome)
 
     final = outcome.decision
     body = RouteResponse(

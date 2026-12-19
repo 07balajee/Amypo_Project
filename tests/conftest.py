@@ -73,3 +73,18 @@ def qa_client(isolated_settings, fake_router):
         app.state.router_client = fake_router
         app.state.pipeline.router = fake_router
         yield client
+
+
+@pytest.fixture()
+def qa_full_client(isolated_settings, fake_router):
+    """Q&A app with both documents and structured academic/placement tables loaded."""
+    from app.ingest.adapters import get_adapter
+    from app.ingest.loaders import load_all
+    from app.qa.api import app
+
+    with conn_module.get_amypo_conn() as conn:
+        load_all(get_adapter("synthetic"), conn, ("docs", "tables"))
+    with TestClient(app) as client:
+        app.state.router_client = fake_router
+        app.state.pipeline.router = fake_router
+        yield client

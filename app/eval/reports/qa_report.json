@@ -1,0 +1,57 @@
+{
+  "total_questions": 85,
+  "overall_accuracy": 0.8941,
+  "by_type": {
+    "access_control": {
+      "total": 9,
+      "correct": 9,
+      "accuracy": 1.0
+    },
+    "eligibility": {
+      "total": 11,
+      "correct": 11,
+      "accuracy": 1.0
+    },
+    "knowledge": {
+      "total": 31,
+      "correct": 22,
+      "accuracy": 0.7097
+    },
+    "record": {
+      "total": 15,
+      "correct": 15,
+      "accuracy": 1.0
+    },
+    "skill_gap": {
+      "total": 6,
+      "correct": 6,
+      "accuracy": 1.0
+    },
+    "unanswerable": {
+      "total": 13,
+      "correct": 13,
+      "accuracy": 1.0
+    }
+  },
+  "citation_validity": 1.0,
+  "false_abstention_rate": 0.0159,
+  "retrieval": {
+    "precision_at_k": 0.2581,
+    "recall_at_k": 0.9677,
+    "mrr": 0.8898
+  },
+  "ablations": {
+    "hybrid": {
+      "recall_at_k": 0.9677,
+      "mrr": 0.8898
+    },
+    "bm25_only": {
+      "recall_at_k": 0.9677,
+      "mrr": 0.9194
+    },
+    "vector_only": {
+      "recall_at_k": 0.9032,
+      "mrr": 0.8253
+    }
+  }
+}

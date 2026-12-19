@@ -6,6 +6,7 @@ COPY app ./app
 RUN pip install --no-cache-dir ".[dashboard]"
 
 COPY config.yaml ./
+COPY data/synthetic ./data/synthetic
 
 EXPOSE 8501
 HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=5 \

@@ -16,6 +16,7 @@ from app.core.embed import EmbedderError
 from app.qa.retrieval.bm25 import BM25Index
 from app.qa.retrieval.fuse import rrf
 from app.qa.retrieval.quarantine import injection_match
+from app.qa.retrieval.rerank import Reranker, RerankerError, rerank
 from app.qa.retrieval.vector import VectorIndex
 
 log = logging.getLogger(__name__)
@@ -41,9 +42,11 @@ class Retrieval:
 
 
 class HybridRetriever:
-    def __init__(self, cfg: RetrievalConfig, vectors: VectorIndex) -> None:
+    def __init__(self, cfg: RetrievalConfig, vectors: VectorIndex,
+                 reranker: Reranker | None = None) -> None:
         self._cfg = cfg
         self.vectors = vectors
+        self._reranker = reranker
         self.bm25 = BM25Index([], [])
         self.index_version: str | None = None
         self._chunks: dict[str, dict] = {}
@@ -117,6 +120,17 @@ class HybridRetriever:
         cosine = dict(vec_hits)
         fused = rrf([[c for c, _ in bm25_hits], [c for c, _ in vec_hits]], k=cfg.rrf_k)
 
+        if cfg.rerank and self._reranker is not None and fused:
+            pool = [(cid, score) for cid, score in fused[:12] if cid in self._chunks]
+            if len(pool) > 1:
+                try:
+                    order = await rerank(
+                        self._reranker, question, [self._chunks[cid]["text"] for cid, _ in pool], len(pool)
+                    )
+                    fused = [pool[i] for i in order] + fused[12:]
+                except RerankerError as exc:
+                    log.warning("reranker failed, keeping RRF order: %s", exc)
+
         passages: list[Passage] = []
         budget = cfg.context_max_tokens
         for cid, score in fused:
@@ -132,3 +146,24 @@ class HybridRetriever:
             if len(passages) == cfg.context_k:
                 break
         return Retrieval(passages, mode)
+
+    async def add_chunks(self, chunks: list[dict]) -> None:
+        """Incrementally add chunks (ADR-2 JD upsert) without a full reindex."""
+        clean_ids: list[str] = []
+        clean_texts: list[str] = []
+        for ch in chunks:
+            cid = ch["chunk_id"]
+            hit = injection_match(ch["text"])
+            if hit:
+                self.quarantined[cid] = hit
+                continue
+            self._chunks[cid] = dict(ch)
+            clean_ids.append(cid)
+            clean_texts.append(ch["text"])
+        if clean_ids:
+            self.bm25 = BM25Index(list(self._chunks), [c["text"] for c in self._chunks.values()])
+            if self.vector_status == "ready":
+                try:
+                    await self.vectors.upsert(clean_ids, clean_texts)
+                except EmbedderError as exc:
+                    log.warning("incremental vector upsert failed (BM25 updated): %s", exc)

@@ -43,6 +43,16 @@ class HealthResponse(BaseModel):
     version: str
 
 
+class AddCompanyRequest(BaseModel):
+    user_id: str
+    jd_text: str = ""
+    company_id: str | None = None
+    name: str | None = None
+    role: str | None = None
+    confirm: bool = False
+    draft: dict[str, Any] | None = None
+
+
 def abstain_response(intent: str = "out_of_scope") -> AskResponse:
     return AskResponse(
         answer=ABSTAIN_MESSAGE,

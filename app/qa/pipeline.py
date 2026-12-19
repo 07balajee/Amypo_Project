@@ -45,7 +45,8 @@ class KnowledgePipeline:
         self.router = router
         self._embedder = embedder
 
-    async def answer(self, question: str, user_id: str | None) -> tuple[AskResponse, Trace]:
+    async def answer(self, question: str, user_id: str | None,
+                     complexity_hint: str | None = None) -> tuple[AskResponse, Trace]:
         trace = Trace()
         retrieval = await self.retriever.retrieve(question)
         trace.retrieval_mode = retrieval.mode
@@ -59,7 +60,8 @@ class KnowledgePipeline:
         try:
             # Documents are the same for everyone, so knowledge answers are cached globally.
             routed = await self.router.route(request_id, question, messages,
-                                              self._cfg.generation.max_tokens, user_scope="global")
+                                              self._cfg.generation.max_tokens, user_scope="global",
+                                              complexity_hint=complexity_hint)
         except RouterUnavailable as exc:
             log.warning("router unavailable, extractive fallback: %s", exc)
             trace.route_reasoning = f"router unavailable: {exc}"

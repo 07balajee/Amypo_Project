@@ -21,6 +21,7 @@ class Thresholds(BaseModel):
     local_max_cpu_pct: int = 90
     local_max_queue: int = 4
     remote_min_bw_kbps: int = 64
+    remote_max_queue: int = 2
 
 
 class Weights(BaseModel):
@@ -53,6 +54,7 @@ class Hysteresis(BaseModel):
 
 class Concurrency(BaseModel):
     local: int = 2
+    remote: int = 1
 
 
 class Timeouts(BaseModel):

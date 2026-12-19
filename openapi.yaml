@@ -160,11 +160,8 @@ paths:
   /api/v1/admin/reindex:
     post:
       summary: Admin Reindex
-      description: 'Re-read chunks (after `python -m app.ingest.cli`) and rebuild
-        BM25 + vectors. Old router
-
-        cache entries can''t be served for the new content: their key includes the
-        grounded prompt.'
+      description: Re-read chunks & companies (after `python -m app.ingest.cli`) and
+        rebuild BM25 + vectors.
       operationId: admin_reindex_api_v1_admin_reindex_post
       responses:
         '200':
@@ -175,6 +172,35 @@ paths:
                 additionalProperties: true
                 type: object
                 title: Response Admin Reindex Api V1 Admin Reindex Post
+      tags:
+      - qa
+  /api/v1/admin/companies:
+    post:
+      summary: Admin Add Company
+      description: "Staff-only incremental company + JD ingestion (CLAUDE.md \xA7\
+        2a, ADR-2)."
+      operationId: admin_add_company_api_v1_admin_companies_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddCompanyRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response Admin Add Company Api V1 Admin Companies Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
       tags:
       - qa
 components:
@@ -372,6 +398,44 @@ components:
       - msg
       - type
       title: ValidationError
+    AddCompanyRequest:
+      properties:
+        user_id:
+          type: string
+          title: User Id
+        jd_text:
+          type: string
+          title: Jd Text
+          default: ''
+        company_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Company Id
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Name
+        role:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Role
+        confirm:
+          type: boolean
+          title: Confirm
+          default: false
+        draft:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Draft
+      type: object
+      required:
+      - user_id
+      title: AddCompanyRequest
     AskMeta:
       properties:
         path:

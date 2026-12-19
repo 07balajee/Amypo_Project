@@ -74,3 +74,10 @@ class VectorIndex:
         res = self._col.query(query_embeddings=qv.tolist(), n_results=min(k, len(self)),
                               include=["distances"])
         return [(cid, 1.0 - float(d)) for cid, d in zip(res["ids"][0], res["distances"][0], strict=True)]
+
+    async def upsert(self, chunk_ids: list[str], texts: list[str]) -> None:
+        """Incrementally embed and upsert chunks into the active collection (ADR-2)."""
+        if self._col is None or not chunk_ids:
+            return
+        vectors = await self._embedder.embed_documents(texts)
+        self._col.upsert(ids=chunk_ids, embeddings=vectors.tolist())
