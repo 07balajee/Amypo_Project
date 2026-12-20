@@ -28,3 +28,5 @@ data/models/
 
 # personal scratch notes / step-by-step guides
 *.tmp.md
+
+.env

@@ -122,8 +122,11 @@ def evaluate_eligibility(conn: DBConn, student_id: str, company_id: str) -> Elig
 
 def run_eligibility_check(
     conn: DBConn, company_id: str | None, target_student_id: str | None, all_students: bool,
+    generic_companies: bool = False,
 ) -> StructuredResult:
     if not company_id:
+        if target_student_id and not all_students and generic_companies:
+            return _list_eligible_companies_for_student(conn, target_student_id)
         return StructuredResult(_abstain_sql("eligibility_check"), "no matching company found")
 
     if all_students:
@@ -163,3 +166,43 @@ def _list_eligible_for_company(conn: DBConn, company_id: str) -> StructuredResul
     else:
         ans = f"No students currently meet the criteria for {label}."
     return StructuredResult(sql_response("eligibility_check", ans, sources))
+
+
+def _list_eligible_companies_for_student(conn: DBConn, student_id: str) -> StructuredResult:
+    """Evaluate a single student against all placement companies in AMYPO."""
+    comps = conn.execute(
+        "SELECT id, name, role, ctc_lpa FROM companies ORDER BY ctc_lpa DESC, name"
+    ).fetchall()
+    if not comps:
+        return StructuredResult(_abstain_sql("eligibility_check"), "no companies configured")
+
+    eligible_lines: list[str] = []
+    near_miss_lines: list[str] = []
+    sources: list[Source] = []
+    seen_sids: set[str] = set()
+
+    for c in comps:
+        rep = evaluate_eligibility(conn, student_id, c["id"])
+        if rep is None:
+            continue
+        for s in rep.sources:
+            if s.record_id not in seen_sids:
+                seen_sids.add(s.record_id)
+                sources.append(s)
+        tag = f"{rep.company_label} ({float(c['ctc_lpa']):g} LPA)"
+        if rep.eligible:
+            eligible_lines.append(tag)
+        elif len(rep.failures) <= 2:
+            near_miss_lines.append(f"{tag} [needs: {'; '.join(rep.failures)}]")
+
+    if not seen_sids:
+        return StructuredResult(_abstain_sql("eligibility_check"), f"missing student {student_id}")
+
+    parts: list[str] = []
+    if eligible_lines:
+        parts.append(f"Eligible right now for {student_id} ({len(eligible_lines)}): {', '.join(eligible_lines)}.")
+    else:
+        parts.append(f"{student_id} does not currently meet all criteria for any of the {len(comps)} companies.")
+    if near_miss_lines:
+        parts.append(f"Close stretch targets: {', '.join(near_miss_lines[:4])}.")
+    return StructuredResult(sql_response("eligibility_check", " ".join(parts), sources))

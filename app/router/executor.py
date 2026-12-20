@@ -130,8 +130,10 @@ class Executor:
         return res
 
     def remote_context(self, prompt_tokens: int) -> RemoteContext | None:
-        """Current view of the remote tier for decide(); None when it isn't configured."""
+        """Current view of the remote tier for decide(); None when it isn't configured or keyed."""
         if self._pricing is None or self._breaker is None:
+            return None
+        if not getattr(self._gateway, "remote_ready", True):
             return None
         return RemoteContext(self._pricing, self._breaker.describe(), prompt_tokens)
 

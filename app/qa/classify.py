@@ -108,6 +108,14 @@ _COMPANY_CATALOG_KW = re.compile(
     r"(compan(y|ies)|recruiters?|drives?)\b.*\b(yet to come|coming|visiting|available|listed|hiring|open)\b)",
     re.IGNORECASE,
 )
+_OPEN_REASONING_CUE = re.compile(
+    r"\b(aim|target|suit|fit|fits|recommend\w*|suggest\w*|compare|vs|versus|choose|"
+    r"capabilit\w*|profile|strengths?|weakness\w*|ready|readiness|chances?|stand\s+a\s+chance|"
+    r"prepare|preparation|road\s*map|study\s+plan|strategy|tips|rounds?|should\s+i|"
+    r"if\s+i\s+(improve|learn|upskill|raise|get)|unlock|overall)\b",
+    re.IGNORECASE,
+)
+_COMPANY_ADVISORY_RE = _OPEN_REASONING_CUE
 _COMPANY_CRITERIA_KW = re.compile(
     r"\b(criteria|cut-?off|requirements?|required\s+skills?|minimum\s+cgpa|package|ctc|lpa|branches|depts?)\b",
     re.IGNORECASE,
@@ -155,6 +163,7 @@ class ExtractedEntities:
     course_codes: list[str] = field(default_factory=list)
     company_id: str | None = None
     company_name: str | None = None
+    company_ids: list[str] = field(default_factory=list)
     top_n: int | None = None
     record_kind: str | None = None
     session_type: str | None = None
@@ -166,6 +175,7 @@ class ExtractedEntities:
             "course_codes": self.course_codes,
             "company_id": self.company_id,
             "company_name": self.company_name,
+            "company_ids": self.company_ids,
             "top_n": self.top_n,
             "record_kind": self.record_kind,
             "session_type": self.session_type,
@@ -229,6 +239,30 @@ def load_companies(conn: DBConn) -> list[CompanyRef]:
     return [CompanyRef(r["id"], r["name"], r["role"]) for r in rows]
 
 
+def match_companies(question: str, companies: list[CompanyRef]) -> list[CompanyRef]:
+    """Return all distinct companies matched in `question`, ordered best-first."""
+    if not companies:
+        return []
+    q_low = question.lower()
+    matched: list[CompanyRef] = []
+    for c in companies:
+        if (c.label.lower() in q_low or re.search(rf"\b{re.escape(c.name.lower())}\b", q_low)) and all(
+            m.name != c.name or c.label.lower() in q_low for m in matched
+        ):
+            matched.append(c)
+    if matched:
+        # If both a brand name and exact role matched for the same company, keep the longest label per company name.
+        by_name: dict[str, CompanyRef] = {}
+        for c in matched:
+            prev = by_name.get(c.name)
+            if prev is None or len(c.label) > len(prev.label):
+                by_name[c.name] = c
+        return sorted(by_name.values(), key=lambda c: len(c.label), reverse=True)
+
+    single = match_company(question, companies)
+    return [single] if single is not None else []
+
+
 def match_company(question: str, companies: list[CompanyRef]) -> CompanyRef | None:
     """Fuzzy-match a company name/role in `question` without false-matching unknown companies."""
     if not companies:
@@ -269,11 +303,13 @@ def extract_entities(
             if c not in codes:
                 codes.append(c)
     comp = match_company(question, companies)
+    all_comps = match_companies(question, companies)
     top_m = _TOP_N.search(question)
     top_n = int(top_m.group(1)) if top_m else None
 
     record_kind: str | None = None
     session_type: str | None = None
+    is_open = bool(_OPEN_REASONING_CUE.search(question)) or len(all_comps) >= 2
     if _ATTENDANCE_KW.search(question):
         record_kind = "attendance"
     elif _GRADE_KW.search(question):
@@ -292,11 +328,16 @@ def extract_entities(
             session_type = "lecture"
     elif _SKILLS_LIST_KW.search(question):
         record_kind = "skills"
-    elif _COURSE_CATALOG_KW.search(question) and not _KNOWLEDGE_STRONG.search(question):
+    elif _COURSE_CATALOG_KW.search(question) and not is_open and not _KNOWLEDGE_STRONG.search(question):
         record_kind = "courses"
-    elif comp is not None and _COMPANY_CRITERIA_KW.search(question) and not _KNOWLEDGE_STRONG.search(question):
+    elif comp is not None and _COMPANY_CRITERIA_KW.search(question) and not is_open and not _KNOWLEDGE_STRONG.search(question):
         record_kind = "company_criteria"
-    elif comp is None and _COMPANY_CATALOG_KW.search(question) and not _KNOWLEDGE_STRONG.search(question):
+    elif (
+        comp is None
+        and _COMPANY_CATALOG_KW.search(question)
+        and not is_open
+        and not _KNOWLEDGE_STRONG.search(question)
+    ):
         record_kind = "companies"
 
     all_stu = bool(_ALL_STUDENTS.search(question))
@@ -314,6 +355,7 @@ def extract_entities(
         course_codes=codes,
         company_id=comp.company_id if comp else None,
         company_name=comp.label if comp else None,
+        company_ids=[c.company_id for c in all_comps],
         top_n=top_n,
         record_kind=record_kind,
         session_type=session_type,
@@ -381,6 +423,15 @@ class IntentClassifier:
         if _MATCH_KW.search(question) and (ent.company_id is not None or "student" in question.lower()
                                           or "candidate" in question.lower()):
             return "match_students"
+
+        # Multi-company comparisons or open strategic/advisory prompts should not be locked into
+        # single-company rigid SQL dumps when no strong academic-policy rule applies.
+        if (
+            (len(ent.company_ids) >= 2 or _OPEN_REASONING_CUE.search(question))
+            and not _KNOWLEDGE_STRONG.search(question)
+            and ent.record_kind not in ("attendance", "grade", "cgpa", "backlogs", "skills", "schedule")
+        ):
+            return None
 
         # Skill gap
         if _SKILL_GAP_KW.search(question) and (ent.company_id is not None or _PERSONAL_REF.search(question)
@@ -454,7 +505,7 @@ class IntentClassifier:
                 f"cls-{uuid.uuid4().hex[:8]}",
                 question,
                 [{"role": "system", "content": "Output valid compact JSON only."}, {"role": "user", "content": prompt}],
-                96,
+                256,
                 user_scope="global",
                 complexity_hint="low",
             )
@@ -475,7 +526,7 @@ class IntentClassifier:
             cname = parsed.get("company_name")
             if isinstance(cname, str) and cname and not new_ent.company_id:
                 comp = match_company(cname, self.companies)
-                if comp is not None:
+                if comp is not None and fuzz.partial_ratio(comp.name.lower(), question.lower()) >= 75:
                     new_ent.company_id = comp.company_id
                     new_ent.company_name = comp.label
             ccode = parsed.get("course_code")

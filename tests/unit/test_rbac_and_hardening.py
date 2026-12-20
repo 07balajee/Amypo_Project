@@ -297,3 +297,149 @@ def test_real_cloud_gateway_client_urls_headers_and_course_name_resolution(qa_fu
         headers=st_hdr,
     )
     assert cleared.status_code == 200 and "14 students are eligible for Zoho SDE" in cleared.json()["answer"]
+
+
+def test_groq_cloud_api_streaming_and_unkeyed_remote_context():
+    import asyncio
+
+    import httpx
+
+    from app.core.config import BreakerConfig
+    from app.core.inference.client import GatewayError, HttpGatewayClient
+    from app.core.inference.remote import RemotePricing
+    from app.router.breaker import CircuitBreaker
+    from app.router.executor import Executor
+
+    seen_reqs: list[tuple[str, str, str | None, dict]] = []
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        seen_reqs.append((request.method, str(request.url), request.headers.get("user-agent"), body))
+        if body.get("messages", [{}])[-1].get("content") == "fail_auth":
+            return httpx.Response(401, json={"error": {"message": "Invalid API Key"}})
+        sse = (
+            'data: {"choices":[{"delta":{"content":"Groq "},"finish_reason":null}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"fast."},"finish_reason":"stop"}]}\n\n'
+            'data: {"choices":[],"x_groq":{"usage":{"prompt_tokens":18,"completion_tokens":4,"completion_time":0.02}}}\n\n'
+            'data: [DONE]\n\n'
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    gw = HttpGatewayClient(
+        local_url="http://inference:8081",
+        remote_url="https://api.groq.com/openai/v1",
+        remote_model="llama-3.3-70b-versatile",
+        remote_api_key="test-groq-key-123",
+        tps_prior={"local": 12.0, "remote": 150.0},
+        transport=httpx.MockTransport(groq_handler),
+    )
+    assert gw.remote_ready is True
+
+    async def run_stream():
+        events = []
+        async for ev in gw.generate_stream("remote", [{"role": "user", "content": "hi"}], 64):
+            events.append(ev)
+        try:
+            await gw.generate("remote", [{"role": "user", "content": "fail_auth"}], 16)
+            raise AssertionError("expected GatewayError")
+        except GatewayError as exc:
+            err_msg = str(exc)
+        await gw.aclose()
+        return events, err_msg
+
+    events, err_msg = asyncio.run(run_stream())
+    assert seen_reqs[0][1] == "https://api.groq.com/openai/v1/chat/completions"
+    assert seen_reqs[0][2] == "amypo-router/1.0"
+    assert seen_reqs[0][3]["model"] == "llama-3.3-70b-versatile"
+    assert seen_reqs[0][3]["stream_options"] == {"include_usage": True}
+    done_ev = next(e for e in events if e.get("done"))["result"]
+    assert done_ev.text == "Groq fast."
+    assert done_ev.tokens_in == 18 and done_ev.tokens_out == 4
+    assert gw.tokens_per_second("remote") > 150.0
+    assert "HTTP 401" in err_msg and "Invalid API Key" in err_msg
+
+    unkeyed = HttpGatewayClient("http://inference:8081", "https://api.groq.com/openai/v1", remote_api_key="")
+    assert unkeyed.remote_ready is False
+    ex = Executor(
+        unkeyed,
+        None,  # type: ignore[arg-type]
+        RouterConfig(),
+        pricing=RemotePricing(),
+        breaker=CircuitBreaker(BreakerConfig()),
+    )
+    assert ex.remote_context(50) is None
+    asyncio.run(unkeyed.aclose())
+
+
+def test_personalized_company_advisory_and_multi_eligibility(qa_full_client, fake_router):
+    s_login = qa_full_client.post("/api/v1/auth/login", json={"user_id": "S2023CS041", "passcode": "student123"})
+    s_hdr = {"Authorization": f"Bearer {s_login.json()['access_token']}"}
+
+    # Capability/target-company advisory should route with personal eligibility context, NOT raw catalog dump
+    fake_router.reply = "Aim for Zoho SDE and TCS Digital first based on your CGPA and skills."
+    adv1 = qa_full_client.post(
+        "/api/v1/chat",
+        json={"message": "What type of companies should i aim for based for my capablities", "mode": "qa"},
+        headers=s_hdr,
+    )
+    assert adv1.status_code == 200
+    b1 = adv1.json()
+    assert b1["meta"].get("fallback_to_model") is True
+    assert "Zoho SDE" in b1["answer"] and "Placement companies in AMYPO" not in b1["answer"]
+    assert fake_router.calls[-1]["query"] is not None
+    assert "Student S2023CS041" in fake_router.calls[-1]["query"]
+
+    adv2 = qa_full_client.post(
+        "/api/v1/chat",
+        json={"message": "what companies should i aim for?", "mode": "qa"},
+        headers=s_hdr,
+    )
+    assert adv2.status_code == 200 and adv2.json()["meta"].get("fallback_to_model") is True
+    assert "Student S2023CS041" in fake_router.calls[-1]["query"]
+
+    # Explicit multi-company eligibility check runs deterministically across all companies
+    elig_all = qa_full_client.post(
+        "/api/v1/chat",
+        json={"message": "which companies am I eligible for?", "mode": "qa"},
+        headers=s_hdr,
+    )
+    assert elig_all.status_code == 200
+    eb = elig_all.json()
+    assert eb["meta"]["path"] == "sql" and eb["meta"]["intent"] == "eligibility_check"
+    assert "Eligible right now for S2023CS041" in eb["answer"]
+
+    # Static catalog queries still return deterministic company list
+    cat = qa_full_client.post(
+        "/api/v1/chat",
+        json={"message": "list the companies that are yet to come", "mode": "qa"},
+        headers=s_hdr,
+    )
+    assert cat.status_code == 200 and cat.json()["meta"]["path"] == "sql"
+    assert "Placement companies in AMYPO's records" in cat.json()["answer"]
+
+    # Multi-company comparison + readiness + conditional skill unlock route with RBAC-scoped student context
+    fake_router.reply = "Compare Zoho SDE (eligible) vs Freshworks (missing React)."
+    cmp_resp = qa_full_client.post(
+        "/api/v1/chat",
+        json={"message": "Compare Zoho SDE and Freshworks Frontend Developer for me", "mode": "qa"},
+        headers=s_hdr,
+    )
+    assert cmp_resp.status_code == 200 and cmp_resp.json()["meta"].get("fallback_to_model") is True
+    last_q = fake_router.calls[-1]["query"]
+    assert "Zoho SDE" in last_q and "Freshworks Frontend Developer" in last_q and "Student S2023CS041" in last_q
+
+    ready_resp = qa_full_client.post(
+        "/api/v1/chat",
+        json={"message": "Am I ready for placements overall?", "mode": "qa"},
+        headers=s_hdr,
+    )
+    assert ready_resp.status_code == 200 and ready_resp.json()["meta"].get("fallback_to_model") is True
+    assert "Student S2023CS041" in fake_router.calls[-1]["query"]
+
+    # RBAC preflight still blocks cross-student PII even when advisory words appear
+    rbac_adv = qa_full_client.post(
+        "/api/v1/chat",
+        json={"message": "Compare S2023CS059 skills and what companies he should aim for", "mode": "qa"},
+        headers=s_hdr,
+    )
+    assert rbac_adv.status_code == 200 and rbac_adv.json()["answer"] == "I can only share your own records."

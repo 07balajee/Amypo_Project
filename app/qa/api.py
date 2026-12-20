@@ -32,7 +32,17 @@ from app.core.conversation import ConversationStore
 from app.core.db.conn import get_amypo_conn, get_ops_conn
 from app.core.embed import build_embedder
 from app.core.rate_limit import SlidingWindowLimiter
-from app.qa.classify import ExtractedEntities, IntentClassifier, load_companies, load_courses
+from app.qa.classify import (
+    _ALL_STUDENTS,
+    _MATCH_KW,
+    _OUT_OF_SCOPE,
+    Classification,
+    ExtractedEntities,
+    IntentClassifier,
+    extract_entities,
+    load_companies,
+    load_courses,
+)
 from app.qa.pipeline import KnowledgePipeline, Trace
 from app.qa.retrieval.rerank import HttpReranker, OverlapReranker
 from app.qa.retrieval.retriever import HybridRetriever
@@ -49,10 +59,10 @@ from app.qa.schemas import (
     LoginResponse,
     abstain_response,
 )
-from app.qa.structured.access import authorize, resolve_user
+from app.qa.structured.access import REFUSAL_MESSAGE, authorize, resolve_user
 from app.qa.structured.companies import _slugify, extract_jd_draft, normalise_skills, upsert_company
 from app.qa.structured.db_context import gather_db_passages
-from app.qa.structured.eligibility import run_eligibility_check
+from app.qa.structured.eligibility import evaluate_eligibility, run_eligibility_check
 from app.qa.structured.matching import run_match_students
 from app.qa.structured.skill_gap import run_skill_gap
 from app.qa.structured.sql_templates import _company_criteria_lookup, run_record_lookup
@@ -177,15 +187,20 @@ _PLACEMENT_OUTCOME_CHAT_RE = re.compile(
     r"selected\s+students?|job\s+offers?)\b",
     re.IGNORECASE,
 )
-_OPEN_PREP_RE = re.compile(
+_ADVISORY_OR_PREP_RE = re.compile(
     r"\b(prepare|preparation|road\s*map|study\s+plan|interview\s+(tips|rounds|prep)|"
     r"type\s+of\s+rounds|how\s+(should|do|can)\s+i\s+(prepare|crack|clear|start)|"
-    r"explain\s+(?!the\s+(policy|rule|grading))|compare\s+)\b",
+    r"explain\s+(?!the\s+(policy|rule|grading))|compare|vs|versus|"
+    r"aim|target|suit|fit|fits|recommend\w*|suggest\w*|capabilit\w*|ready|readiness|"
+    r"stand\s+a\s+chance|chances?|if\s+i\s+(improve|learn|upskill|raise|get)|unlock|"
+    r"overall\s+(performance|readiness|profile))\b",
     re.IGNORECASE,
 )
+_GENERIC_COMPANIES_RE = re.compile(r"\b(companies|drives|roles|recruiters|placements|any company)\b", re.IGNORECASE)
 _INSTITUTIONAL_GUARD_RE = re.compile(
     r"\b(policy|rule|syllabus|unit\s*\d|prerequisite|condonation|tuition|hostel|"
-    r"library|hall\s*ticket|re-?evaluation|my\s+(attendance|grade|grades|cgpa|backlogs|skills))\b",
+    r"library|hall\s*ticket|re-?evaluation|stages\s+of|one-offer|dream\s+company|"
+    r"my\s+(attendance|grade|grades|cgpa|backlogs|skills))\b",
     re.IGNORECASE,
 )
 _OUT_OF_SCOPE_CHAT_MSG = (
@@ -240,6 +255,8 @@ def _chat_unhandleable_message(question: str, cls) -> str | None:
             if conn.execute("SELECT 1 FROM students WHERE id = ?", (sid,)).fetchone() is None:
                 return _UNHANDLEABLE_CHAT_MSG
     if cls.intent in ("eligibility_check", "match_students", "skill_gap") and cls.entities.company_id is None:
+        if cls.intent == "eligibility_check" and not cls.entities.all_students and _GENERIC_COMPANIES_RE.search(question):
+            return None
         return _UNHANDLEABLE_CHAT_MSG
     return None
 
@@ -319,7 +336,7 @@ async def _route_chat_fallback(
     query = req.message
     max_tokens = req.max_tokens
     if fallback_to_model:
-        max_tokens = max(req.max_tokens, 320)
+        max_tokens = max(req.max_tokens, 900)
         suffix = (
             f"\n\n[AMYPO context: {extra_context}]" if extra_context else ""
         ) + "\n(Answer concisely and completely within ~200 words so every section finishes cleanly.)"
@@ -363,14 +380,122 @@ async def _route_chat_fallback(
         raise HTTPException(status_code=503, detail=f"router unavailable: {exc}") from exc
 
 
-def _build_chat_company_context(question: str, cls) -> str | None:
-    if not cls.entities.company_id:
-        return None
+def _preflight_chat_block(question: str, ent: ExtractedEntities, user: AuthUser) -> tuple[str, bool] | None:
+    """Enforce RBAC, out-of-scope, and unlisted-domain boundaries before any open LLM routing.
+
+    Returns `(message, cannot_handle_flag)` when deterministic guard blocks the request.
+    """
+    if _OUT_OF_SCOPE.search(question):
+        return _OUT_OF_SCOPE_CHAT_MSG, True
+    if user.role == "student":
+        if any(sid != (user.student_id or "").upper() for sid in ent.student_ids):
+            return REFUSAL_MESSAGE, False
+        if ent.all_students or _ALL_STUDENTS.search(question) or (
+            _MATCH_KW.search(question) and ("student" in question.lower() or "candidate" in question.lower())
+        ):
+            return REFUSAL_MESSAGE, False
+    if _PLACEMENT_OUTCOME_CHAT_RE.search(question):
+        return (
+            "AMYPO's database tracks student profiles, company criteria, placement eligibility, and match rankings, "
+            "but does not store final placement offer outcomes (which students got placed). "
+            "Staff can query e.g. 'Which students are eligible for Zoho SDE?' or 'Rank top 5 students for TCS Digital'."
+        ), True
+    if _UNLISTED_CAMPUS_RE.search(question):
+        return _UNHANDLEABLE_CHAT_MSG, True
     with get_amypo_conn() as conn:
-        res = _company_criteria_lookup(conn, cls.entities.company_id)
-    if res.response.meta.abstained:
-        return None
-    return res.response.answer[:500]
+        for code in ent.course_codes:
+            if conn.execute("SELECT 1 FROM courses WHERE code = ?", (code,)).fetchone() is None:
+                return _UNHANDLEABLE_CHAT_MSG, True
+        for sid in ent.student_ids:
+            if conn.execute("SELECT 1 FROM students WHERE id = ?", (sid,)).fetchone() is None:
+                return _UNHANDLEABLE_CHAT_MSG, True
+    return None
+
+
+def _should_route_to_advisory_model(question: str, ent: ExtractedEntities) -> bool:
+    if _INSTITUTIONAL_GUARD_RE.search(question):
+        return False
+    if ent.record_kind in ("attendance", "grade", "cgpa", "backlogs", "schedule"):
+        return False
+    return len(ent.company_ids) >= 2 or bool(_ADVISORY_OR_PREP_RE.search(question))
+
+
+def _build_chat_company_context(question: str, cls, user: AuthUser | None = None) -> str | None:
+    ent = cls.entities if hasattr(cls, "entities") else cls
+    target_cids = list(ent.company_ids or ([ent.company_id] if ent.company_id else []))
+    sid = user.student_id if (user is not None and user.student_id) else None
+    include_student_scope = bool(
+        sid and (
+            _ADVISORY_OR_PREP_RE.search(question)
+            or re.search(r"\b(my|i|me|mine|capabilit\w*|profile|ready|chances?|placement)\b", question, re.IGNORECASE)
+        )
+    )
+    with get_amypo_conn() as conn:
+        if target_cids and not include_student_scope:
+            snippets: list[str] = []
+            for cid in target_cids[:3]:
+                res = _company_criteria_lookup(conn, cid)
+                if not res.response.meta.abstained:
+                    snippets.append(res.response.answer)
+            return " | ".join(snippets)[:800] if snippets else None
+
+        comps = conn.execute("SELECT id, name, role, ctc_lpa FROM companies ORDER BY ctc_lpa DESC, name").fetchall()
+        if not comps:
+            return None
+        if not sid:
+            if target_cids:
+                snippets = [
+                    _company_criteria_lookup(conn, cid).response.answer
+                    for cid in target_cids[:3]
+                ]
+                return " | ".join(s for s in snippets if s)[:800] or None
+            lines = [f"{c['name']} {c['role']} ({float(c['ctc_lpa']):g} LPA)" for c in comps]
+            return "AMYPO recruiting companies: " + "; ".join(lines)
+
+        stu = conn.execute(
+            "SELECT id, name, dept, year, cgpa, backlogs, coding_score, projects_count FROM students WHERE id = ?",
+            (sid,),
+        ).fetchone()
+        skills = conn.execute(
+            "SELECT s.name, ss.proficiency FROM student_skills ss JOIN skills s ON s.id = ss.skill_id "
+            "WHERE ss.student_id = ? ORDER BY ss.proficiency DESC",
+            (sid,),
+        ).fetchall()
+        sk_txt = ", ".join(f"{r['name']} {r['proficiency']}/5" for r in skills[:6]) or "none"
+        stu_txt = (
+            f"Student {stu['id']} ({stu['dept']} Y{stu['year']}, CGPA {stu['cgpa']}, "
+            f"backlogs {stu['backlogs']}, coding {stu['coding_score']}, projects {stu['projects_count']}; "
+            f"skills: {sk_txt})"
+            if stu is not None else sid
+        )
+        if target_cids:
+            details: list[str] = []
+            for cid in target_cids[:3]:
+                crit = _company_criteria_lookup(conn, cid).response.answer
+                rep = evaluate_eligibility(conn, sid, cid)
+                status = (
+                    "ELIGIBLE" if (rep and rep.eligible)
+                    else f"GAP: {', '.join(rep.failures)}" if rep
+                    else "criteria lookup"
+                )
+                details.append(f"{crit} [{sid}: {status}]")
+            return f"{stu_txt}. Targets: {' | '.join(details)}"[:950]
+
+        eligible: list[str] = []
+        stretch: list[str] = []
+        for c in comps:
+            rep = evaluate_eligibility(conn, sid, c["id"])
+            if rep is None:
+                continue
+            label = f"{rep.company_label} ({float(c['ctc_lpa']):g} LPA)"
+            if rep.eligible:
+                eligible.append(label)
+            elif len(rep.failures) <= 2:
+                stretch.append(f"{label} missing {', '.join(rep.failures)}")
+        return (
+            f"{stu_txt}. Currently eligible ({len(eligible)}): {', '.join(eligible) or 'none yet'}. "
+            f"Stretch targets: {'; '.join(stretch[:4]) or 'none'}."
+        )[:900]
 
 
 @app.post("/api/v1/ask", response_model=AskResponse)
@@ -402,13 +527,28 @@ async def chat(
     _enforce_rate_limit(request, user.user_id)
 
     if req.mode == "qa":
-        if _OPEN_PREP_RE.search(req.message) and not _INSTITUTIONAL_GUARD_RE.search(req.message):
-            cls_fast = await app.state.classifier.classify(req.message)
-            if cls_fast.intent == "knowledge":
-                ctx = _build_chat_company_context(req.message, cls_fast)
-                return await _route_chat_fallback(
-                    req, user, authorization, fallback_to_model=True, extra_context=ctx
-                )
+        ent_fast = extract_entities(
+            req.message, app.state.classifier.companies, app.state.classifier.courses
+        )
+        blocked = _preflight_chat_block(req.message, ent_fast, user)
+        if blocked is not None:
+            b_msg, cannot_handle = blocked
+            return ChatResponse(
+                mode="qa",
+                answer=b_msg,
+                user_id=user.user_id,
+                role=user.role,
+                sources=[],
+                confidence=0.0 if cannot_handle else 1.0,
+                routed_to=None,
+                meta={"path": "sql", "abstained": cannot_handle, **({"cannot_handle": True} if cannot_handle else {})},
+            )
+        if _should_route_to_advisory_model(req.message, ent_fast):
+            cls_fast = Classification("knowledge", ent_fast, "rule", "medium", req.message)
+            ctx = _build_chat_company_context(req.message, cls_fast, user=user)
+            return await _route_chat_fallback(
+                req, user, authorization, fallback_to_model=True, extra_context=ctx
+            )
         resp, latency_ms, cls = await _run_ask_core(req.message, user.user_id, req.conversation_id)
         if not resp.meta.abstained:
             return ChatResponse(
@@ -437,7 +577,7 @@ async def chat(
                 latency_ms=latency_ms,
                 meta=meta,
             )
-        ctx = _build_chat_company_context(req.message, cls)
+        ctx = _build_chat_company_context(req.message, cls, user=user)
         return await _route_chat_fallback(req, user, authorization, fallback_to_model=True, extra_context=ctx)
 
     return await _route_chat_fallback(req, user, authorization, fallback_to_model=False)
@@ -555,8 +695,14 @@ def _answer_structured(app: FastAPI, cls, user_id: str | None) -> tuple[AskRespo
         if cls.intent == "record_lookup":
             res = run_record_lookup(conn, cls.entities, chk.target_student_id)
         elif cls.intent == "eligibility_check":
-            res = run_eligibility_check(conn, cls.entities.company_id, chk.target_student_id,
-                                        cls.entities.all_students)
+            generic_multi = bool(
+                cls.entities.company_id is None
+                and _GENERIC_COMPANIES_RE.search(cls.rewritten_question)
+            )
+            res = run_eligibility_check(
+                conn, cls.entities.company_id, chk.target_student_id,
+                cls.entities.all_students, generic_companies=generic_multi,
+            )
         elif cls.intent == "match_students":
             res = run_match_students(conn, cls.entities.company_id, app.state.settings.placement.weights,
                                      cls.entities.top_n or 5)

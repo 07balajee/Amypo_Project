@@ -136,12 +136,23 @@ class HttpGatewayClient:
     def is_live_remote(self) -> bool:
         return bool(self._api_keys["remote"])
 
+    @property
+    def remote_ready(self) -> bool:
+        """True when remote can serve traffic (mock/local sim, or HTTPS endpoint with an API key)."""
+        return not self._remote_unconfigured("remote")
+
     def _remote_unconfigured(self, tier: Tier) -> bool:
         return tier == "remote" and self._urls["remote"].startswith("https://") and not self._api_keys["remote"]
 
     def _headers(self, tier: Tier) -> dict[str, str]:
         key = self._api_keys.get(tier)
-        return {"Authorization": f"Bearer {key}"} if key else {}
+        if not key:
+            return {}
+        return {
+            "Authorization": f"Bearer {key}",
+            "User-Agent": "amypo-router/1.0",
+            "Accept": "application/json",
+        }
 
     async def generate(
         self, tier: Tier, messages: list[dict[str, str]], max_tokens: int,
@@ -158,6 +169,8 @@ class HttpGatewayClient:
         }
         if self._models.get(tier):
             payload["model"] = self._models[tier]
+        if "groq.com" in self._urls[tier] and "gpt-oss" in self._models.get(tier, ""):
+            payload["reasoning_effort"] = "low"
         try:
             resp = await self._client.post(
                 _chat_completions_url(self._urls[tier]),
@@ -168,18 +181,22 @@ class HttpGatewayClient:
             resp.raise_for_status()
             data = resp.json()
             choice = data["choices"][0]
-            text = choice["message"]["content"]
+            text = choice["message"].get("content") or ""
         except httpx.TimeoutException as exc:
             raise GatewayError(tier, "timeout", str(exc)) from exc
-        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+        except httpx.HTTPStatusError as exc:
+            raise GatewayError(tier, "unavailable", f"HTTP {exc.response.status_code}: {exc.response.text[:200]}") from exc
+        except httpx.TransportError as exc:
             raise GatewayError(tier, "unavailable", str(exc)) from exc
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise GatewayError(tier, "bad_response", repr(exc)) from exc
 
         latency_ms = int((time.perf_counter() - start) * 1000)
-        usage = data.get("usage") or {}
+        usage = data.get("usage") or (data.get("x_groq") or {}).get("usage") or {}
         tokens_out = int(usage.get("completion_tokens", 0))
         server_tps = (data.get("timings") or {}).get("predicted_per_second")
+        if not server_tps and usage.get("completion_time") and tokens_out:
+            server_tps = tokens_out / float(usage["completion_time"])
         if server_tps:
             self._tps.update(tier, float(server_tps))
         elif tokens_out and latency_ms:
@@ -212,7 +229,9 @@ class HttpGatewayClient:
             }
             if self._models.get(tier):
                 stream_payload["model"] = self._models[tier]
-            if not self._api_keys.get(tier):
+            if "groq.com" in self._urls[tier] and "gpt-oss" in self._models.get(tier, ""):
+                stream_payload["reasoning_effort"] = "low"
+            if not self._api_keys.get(tier) or "groq.com" in self._urls[tier]:
                 stream_payload["stream_options"] = {"include_usage": True}
             async with self._client.stream(
                 "POST",
@@ -232,8 +251,9 @@ class HttpGatewayClient:
                         evt = json.loads(raw)
                     except ValueError:
                         continue
-                    if evt.get("usage"):
-                        usage = evt["usage"]
+                    chunk_usage = evt.get("usage") or (evt.get("x_groq") or {}).get("usage")
+                    if chunk_usage:
+                        usage = chunk_usage
                     if (evt.get("timings") or {}).get("predicted_per_second"):
                         server_tps = float(evt["timings"]["predicted_per_second"])
                     choices = evt.get("choices") or []
@@ -248,12 +268,16 @@ class HttpGatewayClient:
                         yield {"delta": delta}
         except httpx.TimeoutException as exc:
             raise GatewayError(tier, "timeout", str(exc)) from exc
-        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+        except httpx.HTTPStatusError as exc:
+            raise GatewayError(tier, "unavailable", f"HTTP {exc.response.status_code}: {exc.response.text[:200]}") from exc
+        except httpx.TransportError as exc:
             raise GatewayError(tier, "unavailable", str(exc)) from exc
 
         text = "".join(chunks)
         latency_ms = int((time.perf_counter() - start) * 1000)
         tokens_out = int(usage.get("completion_tokens") or max(1, len(text.split())))
+        if not server_tps and usage.get("completion_time") and tokens_out:
+            server_tps = tokens_out / float(usage["completion_time"])
         if server_tps:
             self._tps.update(tier, server_tps)
         elif tokens_out and latency_ms:

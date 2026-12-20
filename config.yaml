@@ -37,7 +37,7 @@ gateway:
   timeout_s: 36
   tps_alpha: 0.2
   temperature: 0.0                     # llama.cpp's default is 0.8; grounded answers want 0
-  tps_prior: { local: 12.0, remote: 35.0 }  # Llama-3.2-3B local on CPU; cloud_api real/sim (EWMA takes over)
+  tps_prior: { local: 12.0, remote: 150.0 }  # Llama-3.2-3B local on CPU; Groq cloud_api (EWMA takes over)
 data: { adapter: synthetic, synthetic_dir: data/synthetic }   # adapter: synthetic | amypo
 services: { router_url: http://router:8000, qa_url: http://qa:8001 }
 conversation: { max_recent_turns: 6, max_history_tokens: 1200, max_summary_chars: 600 }
