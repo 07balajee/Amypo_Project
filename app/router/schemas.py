@@ -2,22 +2,36 @@
 CLAUDE.md §6 — never rename a required field; new fields must be additive only."""
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 RoutedTo = Literal["local_model", "cloud_api", "cache", "offline_fallback"]
 ComplexityHint = Literal["low", "medium", "high"]
+
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 class RouteRequest(BaseModel):
     request_id: str
     query: str
     complexity_hint: ComplexityHint | None = None
-    max_tokens: int = 256
+    max_tokens: int = Field(default=256, ge=1, le=2048)
     user_scope: str = "global"
     dry_run: bool = False
     messages: list[dict[str, str]] | None = None
+    conversation_id: str | None = None
+
+    @field_validator("query")
+    @classmethod
+    def _clean_query(cls, v: str) -> str:
+        cleaned = _CTRL_RE.sub("", v).strip()
+        if not cleaned:
+            raise ValueError("query must not be empty")
+        if len(cleaned) > 12000:
+            raise ValueError("query exceeds 12000 character limit for local 4096-token context")
+        return cleaned
 
 
 class RouteMeta(BaseModel):

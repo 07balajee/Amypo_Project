@@ -149,3 +149,26 @@ def test_incremental_company_addition_adr2(qa_full_client):
     # Immediately queryable for eligibility without restarting or full reindexing
     elig = ask(qa_full_client, "Am I eligible for Stripe Backend Engineer?", user_id="S2023CS001")
     assert elig["meta"]["path"] == "sql" and "Stripe Backend Engineer" in elig["answer"]
+
+
+def test_course_and_company_catalog_lookups(qa_full_client):
+    with get_amypo_conn() as conn:
+        courses_resp = ask(qa_full_client, "list the courses available for this semester", user_id="S2023CS041")
+        assert courses_resp["meta"]["path"] == "sql" and courses_resp["meta"]["abstained"] is False
+        assert "CS301" in courses_resp["answer"] and "CS308" in courses_resp["answer"]
+        assert all(record_exists(conn, s["record_id"]) for s in courses_resp["sources"])
+
+        companies_resp = ask(qa_full_client, "list the companies that are yet to come", user_id="S2023CS041")
+        assert companies_resp["meta"]["path"] == "sql" and companies_resp["meta"]["abstained"] is False
+        assert "Zoho" in companies_resp["answer"] and "TCS" in companies_resp["answer"]
+        assert all(record_exists(conn, s["record_id"]) for s in companies_resp["sources"])
+
+        # Staff phrasing variants: "list the students who can attend Zoho" & "who are eligible for freshworks"
+        attend_resp = ask(qa_full_client, "list the students who can attend Zoho", user_id="staff_placement")
+        assert attend_resp["meta"]["intent"] == "eligibility_check" and attend_resp["meta"]["path"] == "sql"
+        assert "14 students are eligible for Zoho SDE" in attend_resp["answer"]
+
+        fw_resp = ask(qa_full_client, "who are eligible for freshworks", user_id="staff_placement")
+        assert fw_resp["meta"]["intent"] == "eligibility_check" and fw_resp["meta"]["path"] == "sql"
+        assert "Freshworks Frontend Developer" in fw_resp["answer"]
+        assert "Please specify a student ID" not in fw_resp["answer"]

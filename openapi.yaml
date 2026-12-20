@@ -40,12 +40,54 @@ paths:
     post:
       summary: Route
       operationId: route_api_v1_route_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/RouteRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      tags:
+      - router
+  /api/v1/route/stream:
+    post:
+      summary: Route Stream
+      operationId: route_stream_api_v1_route_stream_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
         required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RouteRequest'
       responses:
         '200':
           description: Successful Response
@@ -71,20 +113,29 @@ paths:
 
         is running. Returns the resulting snapshot.'
       operationId: admin_simulate_api_v1_admin_simulate_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/SimulateRequest'
-        required: true
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                additionalProperties: true
                 type: object
+                additionalProperties: true
                 title: Response Admin Simulate Api V1 Admin Simulate Post
         '422':
           description: Validation Error
@@ -114,6 +165,14 @@ paths:
           type: integer
           default: 50
           title: Limit
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
       responses:
         '200':
           description: Successful Response
@@ -132,16 +191,120 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
       tags:
       - router
-  /api/v1/ask:
+  /api/v1/admin/telemetry:
+    get:
+      summary: Admin Telemetry
+      description: Staff-only overview telemetry feed covering route_log and qa_log.
+      operationId: admin_telemetry_api_v1_admin_telemetry_get
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 1000
+          minimum: 1
+          default: 200
+          title: Limit
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Admin Telemetry Api V1 Admin Telemetry Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      tags:
+      - router
+  /api/v1/auth/login:
     post:
-      summary: Ask
-      operationId: ask_api_v1_ask_post
+      summary: Auth Login
+      operationId: auth_login_api_v1_auth_login_post
       requestBody:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AskRequest'
+              $ref: '#/components/schemas/LoginRequest'
         required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      tags:
+      - qa
+  /api/v1/auth/me:
+    get:
+      summary: Auth Me
+      operationId: auth_me_api_v1_auth_me_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                title: Response Auth Me Api V1 Auth Me Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      tags:
+      - qa
+  /api/v1/ask:
+    post:
+      summary: Ask
+      operationId: ask_api_v1_ask_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AskRequest'
       responses:
         '200':
           description: Successful Response
@@ -157,21 +320,106 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
       tags:
       - qa
-  /api/v1/admin/reindex:
+  /api/v1/chat:
     post:
-      summary: Admin Reindex
-      description: Re-read chunks & companies (after `python -m app.ingest.cli`) and
-        rebuild BM25 + vectors.
-      operationId: admin_reindex_api_v1_admin_reindex_post
+      summary: Chat
+      description: Dedicated authenticated Chat endpoint shared by both students and
+        staff.
+      operationId: chat_api_v1_chat_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                additionalProperties: true
+                $ref: '#/components/schemas/ChatResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      tags:
+      - qa
+  /api/v1/chat/stream:
+    post:
+      summary: Chat Stream
+      description: Dedicated SSE streaming Chat endpoint for both students and staff.
+      operationId: chat_stream_api_v1_chat_stream_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+      tags:
+      - qa
+  /api/v1/admin/reindex:
+    post:
+      summary: Admin Reindex
+      description: Re-read chunks & companies (after `python -m app.ingest.cli`) and
+        rebuild BM25 + vectors.
+      operationId: admin_reindex_api_v1_admin_reindex_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
                 type: object
+                additionalProperties: true
                 title: Response Admin Reindex Api V1 Admin Reindex Post
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
       tags:
       - qa
   /api/v1/admin/companies:
@@ -180,20 +428,29 @@ paths:
       description: "Staff-only incremental company + JD ingestion (CLAUDE.md \xA7\
         2a, ADR-2)."
       operationId: admin_add_company_api_v1_admin_companies_post
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/AddCompanyRequest'
-        required: true
       responses:
         '200':
           description: Successful Response
           content:
             application/json:
               schema:
-                additionalProperties: true
                 type: object
+                additionalProperties: true
                 title: Response Admin Add Company Api V1 Admin Companies Post
         '422':
           description: Validation Error
@@ -304,6 +561,8 @@ components:
           title: Complexity Hint
         max_tokens:
           type: integer
+          maximum: 2048.0
+          minimum: 1.0
           title: Max Tokens
           default: 256
         user_scope:
@@ -323,6 +582,11 @@ components:
             type: array
           - type: 'null'
           title: Messages
+        conversation_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Conversation Id
       type: object
       required:
       - request_id
@@ -507,6 +771,147 @@ components:
       - confidence
       - meta
       title: AskResponse
+    ChatRequest:
+      properties:
+        message:
+          type: string
+          title: Message
+        mode:
+          type: string
+          enum:
+          - qa
+          - router
+          title: Mode
+          default: qa
+        complexity_hint:
+          anyOf:
+          - type: string
+            enum:
+            - low
+            - medium
+            - high
+          - type: 'null'
+          title: Complexity Hint
+        conversation_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Conversation Id
+        max_tokens:
+          type: integer
+          maximum: 2048.0
+          minimum: 1.0
+          title: Max Tokens
+          default: 256
+      type: object
+      required:
+      - message
+      title: ChatRequest
+    ChatResponse:
+      properties:
+        mode:
+          type: string
+          enum:
+          - qa
+          - router
+          title: Mode
+        answer:
+          type: string
+          title: Answer
+        user_id:
+          type: string
+          title: User Id
+        role:
+          type: string
+          enum:
+          - student
+          - staff
+          title: Role
+        sources:
+          items:
+            $ref: '#/components/schemas/Source'
+          type: array
+          title: Sources
+        confidence:
+          anyOf:
+          - type: number
+          - type: 'null'
+          title: Confidence
+        routed_to:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Routed To
+        reasoning:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Reasoning
+        latency_ms:
+          type: integer
+          title: Latency Ms
+          default: 0
+        estimated_cost:
+          type: number
+          title: Estimated Cost
+          default: 0.0
+        meta:
+          additionalProperties: true
+          type: object
+          title: Meta
+      type: object
+      required:
+      - mode
+      - answer
+      - user_id
+      - role
+      title: ChatResponse
+    LoginRequest:
+      properties:
+        user_id:
+          type: string
+          title: User Id
+        passcode:
+          type: string
+          title: Passcode
+      type: object
+      required:
+      - user_id
+      - passcode
+      title: LoginRequest
+    LoginResponse:
+      properties:
+        access_token:
+          type: string
+          title: Access Token
+        token_type:
+          type: string
+          title: Token Type
+          default: bearer
+        user_id:
+          type: string
+          title: User Id
+        role:
+          type: string
+          enum:
+          - student
+          - staff
+          title: Role
+        student_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Student Id
+        expires_in:
+          type: integer
+          title: Expires In
+      type: object
+      required:
+      - access_token
+      - user_id
+      - role
+      - expires_in
+      title: LoginResponse
     Source:
       properties:
         record_id:

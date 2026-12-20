@@ -67,3 +67,11 @@ CREATE TABLE IF NOT EXISTS cache_entry (
     expires_at    VARCHAR(40) NOT NULL,
     INDEX idx_cache_entry_scope (scope)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS conversation_state (
+    conversation_id VARCHAR(128) PRIMARY KEY,
+    summary         TEXT NOT NULL,
+    turns_json      MEDIUMTEXT NOT NULL,
+    entities_json   TEXT NOT NULL,
+    updated_at      VARCHAR(40) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

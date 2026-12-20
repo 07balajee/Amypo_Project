@@ -66,3 +66,11 @@ CREATE TABLE IF NOT EXISTS cache_entry (
     expires_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cache_entry_scope ON cache_entry (scope);
+
+CREATE TABLE IF NOT EXISTS conversation_state (
+    conversation_id TEXT PRIMARY KEY,
+    summary         TEXT NOT NULL DEFAULT '',
+    turns_json      TEXT NOT NULL DEFAULT '[]',
+    entities_json   TEXT NOT NULL DEFAULT '{}',
+    updated_at      TEXT NOT NULL
+);

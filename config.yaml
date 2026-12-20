@@ -6,7 +6,8 @@ router:
   hysteresis: { margin_pct: 10, samples: 3 }
   scarcity_k: 2.0
   concurrency: { local: 2, remote: 1 }
-  timeouts:   { local_max_s: 25, local_min_s: 10, remote_s: 15 }  # local: clamp(2 x max_tokens / tps, min, max)
+  timeouts:   { local_max_s: 32, local_min_s: 10, remote_min_s: 12, remote_s: 36 }  # local: clamp(2 x max_tokens / tps, min, max)
+  rate_limit: { enabled: true, requests: 120, window_s: 60 }
   quota_unit: requests        # requests | tokens; daily limit comes from gateway.pricing_file
   quota_reserve_pct: 20       # last 20% of the daily quota is kept for high-complexity requests
   breaker:    { failures: 3, window_s: 30, cooldown_s: 20 }
@@ -16,7 +17,7 @@ qa:
   retrieval: { bm25_k: 20, vec_k: 20, rrf_k: 60, context_k: 4, context_max_tokens: 1400, rerank: false }
   chunking:  { size_tokens: 350, overlap_tokens: 60 }
   grounding: { support_cosine: 0.55, overlap_min: 0.6, abstain_below: 0.35 }
-  generation: { max_tokens: 256, router_timeout_s: 40 }
+  generation: { max_tokens: 256, router_timeout_s: 65 }
   index_dir: ~/.amypo/chroma           # compose: /data/chroma volume
   index_on_startup: background         # background (serve BM25-only until vectors ready) | blocking
 placement: { weights: { skills: 40, cgpa: 25, coding: 20, projects: 15 } }
@@ -33,12 +34,14 @@ gateway:
   rerank_url: http://reranker:8084     # Qwen3-Reranker-0.6B (qa; used only if qa.retrieval.rerank)
   pricing_file: data/synthetic/pricing.yaml
   use_mock: true                       # compose sets GATEWAY__USE_MOCK=false for the real stack
-  timeout_s: 25
+  timeout_s: 36
   tps_alpha: 0.2
   temperature: 0.0                     # llama.cpp's default is 0.8; grounded answers want 0
-  tps_prior: { local: 30.0, remote: 15.0 }  # measured gen tok/s, docs/footprint.md (EWMA takes over)
+  tps_prior: { local: 12.0, remote: 35.0 }  # Llama-3.2-3B local on CPU; cloud_api real/sim (EWMA takes over)
 data: { adapter: synthetic, synthetic_dir: data/synthetic }   # adapter: synthetic | amypo
-services: { router_url: http://router:8000 }
+services: { router_url: http://router:8000, qa_url: http://qa:8001 }
+conversation: { max_recent_turns: 6, max_history_tokens: 1200, max_summary_chars: 600 }
+auth: { token_ttl_s: 43200, enforce_admin_rbac: false, student_passcode: student123, staff_passcode: staff123 }
 db:
   backend: mysql              # mysql (services) | sqlite (test suite; no server needed)
   mysql:

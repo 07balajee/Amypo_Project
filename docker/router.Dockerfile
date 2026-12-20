@@ -10,7 +10,8 @@ COPY config.yaml ./
 # data adapter; paths come from config.yaml). ~0.6 MB.
 COPY data/synthetic ./data/synthetic
 # Train the complexity classifier at build time so it matches this image's scikit-learn.
-RUN python -m app.router.complexity
+# Import via `app.router.complexity` (not `-m`, which pickles classes under `__main__`).
+RUN python -c "from app.router.complexity import main; main()"
 
 ENV GATEWAY__USE_MOCK=false
 EXPOSE 8000

@@ -53,14 +53,14 @@ def authorize(user: UserContext, intent: Intent, ent: ExtractedEntities) -> Acce
             return AccessCheck(True)
         return AccessCheck(False, message=REFUSAL_MESSAGE, reason="student/anon requested match_students")
 
-    # Public course timetables / exam schedules carry no student PII.
+    # Public course timetables, course catalogs, and company listings/criteria carry no student PII.
     if (
         intent == "record_lookup"
-        and ent.record_kind == "schedule"
+        and ent.record_kind in ("schedule", "courses", "companies", "company_criteria")
         and not ent.student_ids
         and not ent.all_students
     ):
-        return AccessCheck(True)
+        return AccessCheck(True, target_student_id=user.student_id)
 
     if ent.all_students:
         if user.role == "staff":

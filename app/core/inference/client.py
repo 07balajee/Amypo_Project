@@ -13,7 +13,9 @@ Besides generating, the gateway is the router's source for two Snapshot fields (
 """
 from __future__ import annotations
 
+import json
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -47,6 +49,11 @@ class GatewayClient(Protocol):
         self, tier: Tier, messages: list[dict[str, str]], max_tokens: int,
         timeout_s: float | None = None,
     ) -> GenerateResult: ...
+
+    async def generate_stream(
+        self, tier: Tier, messages: list[dict[str, str]], max_tokens: int,
+        timeout_s: float | None = None,
+    ) -> AsyncIterator[dict]: ...
 
     def tokens_per_second(self, tier: Tier) -> float: ...
 
@@ -87,8 +94,22 @@ def parse_queue_depth(metrics_text: str) -> int:
     return int(total)
 
 
+def _chat_completions_url(base_url: str) -> str:
+    base = base_url.rstrip("/")
+    if base.endswith(("/v1", "/openai")):
+        return f"{base}/chat/completions"
+    return f"{base}/v1/chat/completions"
+
+
+def _models_url(base_url: str) -> str:
+    base = base_url.rstrip("/")
+    if base.endswith(("/v1", "/openai")):
+        return f"{base}/models"
+    return f"{base}/v1/models"
+
+
 class HttpGatewayClient:
-    """Talks to real llama.cpp server containers over HTTP."""
+    """Talks to local llama.cpp servers and OpenAI-compatible external cloud APIs."""
 
     def __init__(
         self,
@@ -99,23 +120,49 @@ class HttpGatewayClient:
         tps_alpha: float = 0.2,
         temperature: float = 0.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        local_model: str = "",
+        remote_model: str = "",
+        remote_api_key: str = "",
     ) -> None:
-        self._urls: dict[Tier, str] = {"local": local_url, "remote": remote_url}
+        self._urls: dict[Tier, str] = {"local": local_url.rstrip("/"), "remote": remote_url.rstrip("/")}
+        self._models: dict[Tier, str] = {"local": local_model, "remote": remote_model}
+        self._api_keys: dict[Tier, str] = {"local": "", "remote": remote_api_key.strip()}
         self._timeout_s = timeout_s
         self._temperature = temperature
         self._client = httpx.AsyncClient(timeout=timeout_s, transport=transport)
         self._tps = TpsTracker(tps_prior or {"local": 30.0, "remote": 15.0}, tps_alpha)
 
+    @property
+    def is_live_remote(self) -> bool:
+        return bool(self._api_keys["remote"])
+
+    def _remote_unconfigured(self, tier: Tier) -> bool:
+        return tier == "remote" and self._urls["remote"].startswith("https://") and not self._api_keys["remote"]
+
+    def _headers(self, tier: Tier) -> dict[str, str]:
+        key = self._api_keys.get(tier)
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
     async def generate(
         self, tier: Tier, messages: list[dict[str, str]], max_tokens: int,
         timeout_s: float | None = None,
     ) -> GenerateResult:
+        if self._remote_unconfigured(tier):
+            raise GatewayError(tier, "unavailable", "remote API key not configured")
         start = time.perf_counter()
+        payload: dict = {
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "stream": False,
+            "temperature": self._temperature,
+        }
+        if self._models.get(tier):
+            payload["model"] = self._models[tier]
         try:
             resp = await self._client.post(
-                f"{self._urls[tier]}/v1/chat/completions",
-                json={"messages": messages, "max_tokens": max_tokens, "stream": False,
-                      "temperature": self._temperature},
+                _chat_completions_url(self._urls[tier]),
+                json=payload,
+                headers=self._headers(tier),
                 timeout=timeout_s or self._timeout_s,
             )
             resp.raise_for_status()
@@ -145,11 +192,90 @@ class HttpGatewayClient:
             truncated=choice.get("finish_reason") == "length",
         )
 
+    async def generate_stream(
+        self, tier: Tier, messages: list[dict[str, str]], max_tokens: int,
+        timeout_s: float | None = None,
+    ) -> AsyncIterator[dict]:
+        if self._remote_unconfigured(tier):
+            raise GatewayError(tier, "unavailable", "remote API key not configured")
+        start = time.perf_counter()
+        chunks: list[str] = []
+        finish_reason: str | None = None
+        usage: dict = {}
+        server_tps: float | None = None
+        try:
+            stream_payload: dict = {
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "stream": True,
+                "temperature": self._temperature,
+            }
+            if self._models.get(tier):
+                stream_payload["model"] = self._models[tier]
+            if not self._api_keys.get(tier):
+                stream_payload["stream_options"] = {"include_usage": True}
+            async with self._client.stream(
+                "POST",
+                _chat_completions_url(self._urls[tier]),
+                json=stream_payload,
+                headers=self._headers(tier),
+                timeout=timeout_s or self._timeout_s,
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if not raw or raw == "[DONE]":
+                        continue
+                    try:
+                        evt = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if evt.get("usage"):
+                        usage = evt["usage"]
+                    if (evt.get("timings") or {}).get("predicted_per_second"):
+                        server_tps = float(evt["timings"]["predicted_per_second"])
+                    choices = evt.get("choices") or []
+                    if not choices:
+                        continue
+                    c0 = choices[0]
+                    if c0.get("finish_reason"):
+                        finish_reason = c0["finish_reason"]
+                    delta = (c0.get("delta") or {}).get("content")
+                    if delta:
+                        chunks.append(delta)
+                        yield {"delta": delta}
+        except httpx.TimeoutException as exc:
+            raise GatewayError(tier, "timeout", str(exc)) from exc
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            raise GatewayError(tier, "unavailable", str(exc)) from exc
+
+        text = "".join(chunks)
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        tokens_out = int(usage.get("completion_tokens") or max(1, len(text.split())))
+        if server_tps:
+            self._tps.update(tier, server_tps)
+        elif tokens_out and latency_ms:
+            self._tps.update(tier, tokens_out / (latency_ms / 1000))
+        yield {
+            "done": True,
+            "result": GenerateResult(
+                text=text,
+                tokens_in=int(usage.get("prompt_tokens", 0)),
+                tokens_out=tokens_out,
+                latency_ms=latency_ms,
+                truncated=finish_reason == "length",
+            ),
+        }
+
     def tokens_per_second(self, tier: Tier) -> float:
         return self._tps.get(tier)
 
     async def queue_depth(self, tier: Tier) -> int:
-        """0 if metrics are unreachable: an unreachable tier is caught by health(), not here."""
+        """0 for external APIs or unreachable metrics: an unreachable tier is caught by health()."""
+        if self._api_keys.get(tier):
+            return 0
         try:
             resp = await self._client.get(f"{self._urls[tier]}/metrics", timeout=1.0)
             resp.raise_for_status()
@@ -158,7 +284,14 @@ class HttpGatewayClient:
         return parse_queue_depth(resp.text)
 
     async def health(self, tier: Tier) -> bool:
+        if self._remote_unconfigured(tier):
+            return False
         try:
+            if self._api_keys.get(tier):
+                resp = await self._client.get(
+                    _models_url(self._urls[tier]), headers=self._headers(tier), timeout=3.0
+                )
+                return resp.status_code == 200
             resp = await self._client.get(f"{self._urls[tier]}/health", timeout=2.0)
             return resp.status_code == 200
         except httpx.HTTPError:
@@ -171,6 +304,7 @@ class HttpGatewayClient:
 def build_gateway_client(
     use_mock: bool, local_url: str, remote_url: str, timeout_s: float = 25.0,
     tps_prior: dict[str, float] | None = None, tps_alpha: float = 0.2, temperature: float = 0.0,
+    local_model: str = "", remote_model: str = "", remote_api_key: str = "",
 ) -> GatewayClient:
     if use_mock:
         from app.core.inference.mock import MockGateway
@@ -179,4 +313,5 @@ def build_gateway_client(
     return HttpGatewayClient(
         local_url=local_url, remote_url=remote_url, timeout_s=timeout_s,
         tps_prior=tps_prior, tps_alpha=tps_alpha, temperature=temperature,
+        local_model=local_model, remote_model=remote_model, remote_api_key=remote_api_key,
     )

@@ -5,6 +5,7 @@ matching `app/ingest/loaders.py:RECORD_ID_KEYS`.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
 from app.core.db.conn import DBConn
@@ -40,6 +41,12 @@ def run_record_lookup(conn: DBConn, ent: ExtractedEntities, target_student_id: s
 
     if kind == "schedule":
         return _schedule_lookup(conn, ent)
+    if kind == "courses":
+        return _courses_catalog(conn, target_student_id)
+    if kind == "companies":
+        return _companies_catalog(conn)
+    if kind == "company_criteria":
+        return _company_criteria_lookup(conn, ent.company_id)
 
     if ent.all_students:
         if kind == "attendance" and ent.course_codes:
@@ -232,6 +239,94 @@ def _schedule_lookup(conn: DBConn, ent: ExtractedEntities) -> StructuredResult:
     else:
         parts = [f"{r['session_type']} {r['day_or_date']} {r['start_time']}-{r['end_time']} ({r['room']})" for r in rows]
         ans = f"Schedule for {code}: " + "; ".join(parts) + "."
+    return StructuredResult(sql_response("record_lookup", ans, sources))
+
+
+def _courses_catalog(conn: DBConn, target_student_id: str | None) -> StructuredResult:
+    rows = conn.execute(
+        "SELECT code, title, dept, credits FROM courses ORDER BY code"
+    ).fetchall()
+    if not rows:
+        return StructuredResult(_abstain_sql("record_lookup"), "no courses in database")
+    sem_row = conn.execute(
+        "SELECT semester FROM enrollments WHERE (? IS NULL OR student_id = ?) ORDER BY semester DESC LIMIT 1",
+        (target_student_id, target_student_id),
+    ).fetchone()
+    sem_label = f" for semester {sem_row['semester']}" if sem_row else ""
+    sources = [
+        Source(
+            record_id=f"courses:{r['code']}",
+            snippet=f"{r['code']} {r['title']} ({r['dept']}, {r['credits']} credits)",
+        )
+        for r in rows
+    ]
+    listed = "; ".join(f"{r['code']} {r['title']} ({r['dept']}, {r['credits']} cr)" for r in rows)
+    ans = f"Available courses{sem_label} ({len(rows)}): {listed}."
+    return StructuredResult(sql_response("record_lookup", ans, sources))
+
+
+def _companies_catalog(conn: DBConn) -> StructuredResult:
+    rows = conn.execute(
+        """SELECT c.id, c.name, c.role, c.ctc_lpa, cc.min_cgpa, cc.max_backlogs
+           FROM companies c
+           LEFT JOIN company_criteria cc ON cc.company_id = c.id
+           ORDER BY c.ctc_lpa DESC, c.name"""
+    ).fetchall()
+    if not rows:
+        return StructuredResult(_abstain_sql("record_lookup"), "no companies in database")
+    sources = [
+        Source(
+            record_id=f"companies:{r['id']}",
+            snippet=(
+                f"{r['name']} {r['role']} (CTC {r['ctc_lpa']:g} LPA, "
+                f"min CGPA {r['min_cgpa']}, max backlogs {r['max_backlogs']})"
+                if r["min_cgpa"] is not None
+                else f"{r['name']} {r['role']}"
+            ),
+        )
+        for r in rows
+    ]
+    listed = "; ".join(
+        f"{r['name']} {r['role']} ({r['ctc_lpa']:g} LPA, min CGPA {r['min_cgpa']})"
+        if r["min_cgpa"] is not None
+        else f"{r['name']} {r['role']}"
+        for r in rows
+    )
+    ans = f"Placement companies in AMYPO's records ({len(rows)}): {listed}."
+    return StructuredResult(sql_response("record_lookup", ans, sources))
+
+
+def _company_criteria_lookup(conn: DBConn, company_id: str | None) -> StructuredResult:
+    if not company_id:
+        return StructuredResult(_abstain_sql("record_lookup"), "missing company_id for criteria lookup")
+    row = conn.execute(
+        """SELECT c.id, c.name, c.role, c.ctc_lpa, cc.min_cgpa, cc.max_backlogs,
+                  cc.min_attendance, cc.required_skills_json, cc.eligible_depts_json
+           FROM companies c
+           LEFT JOIN company_criteria cc ON cc.company_id = c.id
+           WHERE c.id = ?""",
+        (company_id,),
+    ).fetchone()
+    if row is None:
+        return StructuredResult(_abstain_sql("record_lookup"), f"company {company_id} not found")
+    skill_names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM skills").fetchall()}
+    req_skills = json.loads(row["required_skills_json"] or "[]")
+    skills_txt = ", ".join(
+        f"{skill_names.get(s['skill_id'], s['skill_id'])} (min level {s['min_proficiency']}/5)"
+        for s in req_skills
+    ) or "none specified"
+    depts = json.loads(row["eligible_depts_json"]) if row["eligible_depts_json"] else None
+    depts_txt = ", ".join(depts) if depts else "All branches"
+    ans = (
+        f"Criteria for {row['name']} {row['role']} (CTC {row['ctc_lpa']:g} LPA): "
+        f"minimum CGPA {row['min_cgpa']}, max backlogs {row['max_backlogs']}, "
+        f"minimum attendance {row['min_attendance']}%, eligible branches: {depts_txt}, "
+        f"required skills: {skills_txt}."
+    )
+    sources = [
+        Source(record_id=f"companies:{row['id']}", snippet=f"{row['name']} {row['role']} ({row['ctc_lpa']:g} LPA)"),
+        Source(record_id=f"company_criteria:{row['id']}", snippet=ans),
+    ]
     return StructuredResult(sql_response("record_lookup", ans, sources))
 
 

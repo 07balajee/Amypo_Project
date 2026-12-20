@@ -148,7 +148,7 @@ def _list_eligible_for_company(conn: DBConn, company_id: str) -> StructuredResul
     comp = conn.execute("SELECT id, name, role FROM companies WHERE id = ?", (company_id,)).fetchone()
     if comp is None:
         return StructuredResult(_abstain_sql("eligibility_check"), f"unknown company {company_id}")
-    student_ids = [r["id"] for r in conn.execute("SELECT id FROM students ORDER BY rowid").fetchall()]
+    student_ids = [r["id"] for r in conn.execute("SELECT id FROM students ORDER BY id").fetchall()]
     eligible_ids: list[str] = []
     for sid in student_ids:
         rep = evaluate_eligibility(conn, sid, company_id)

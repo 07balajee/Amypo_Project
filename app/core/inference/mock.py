@@ -56,6 +56,16 @@ class MockGateway:
             truncated=tokens_out >= max_tokens,
         )
 
+    async def generate_stream(
+        self, tier: Tier, messages: list[dict[str, str]], max_tokens: int,
+        timeout_s: float | None = None,
+    ):
+        result = await self.generate(tier, messages, max_tokens, timeout_s=timeout_s)
+        words = result.text.split(" ")
+        for idx, w in enumerate(words):
+            yield {"delta": w if idx == len(words) - 1 else w + " "}
+        yield {"done": True, "result": result}
+
     def tokens_per_second(self, tier: Tier) -> float:
         return self._tps[tier]
 

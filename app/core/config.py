@@ -60,7 +60,14 @@ class Concurrency(BaseModel):
 class Timeouts(BaseModel):
     local_max_s: float = 25.0   # CLAUDE.md §7: min(25 s, 2 x max_tokens / local_tps) ...
     local_min_s: float = 10.0   # ... floored: covers prompt processing + a cold (paged-out) model
-    remote_s: float = 15.0      # cloud_api, including the simulated network delay
+    remote_min_s: float = 12.0  # floor for short remote queries + cold start
+    remote_s: float = 15.0      # ceiling for cloud_api, including the simulated network delay
+
+
+class RateLimitConfig(BaseModel):
+    enabled: bool = True
+    requests: int = 120
+    window_s: int = 60
 
 
 class BreakerConfig(BaseModel):
@@ -87,6 +94,7 @@ class RouterConfig(BaseModel):
     quota_reserve_pct: float = 20.0  # below this share of the daily quota, cloud_api serves high only
     breaker: BreakerConfig = BreakerConfig()
     complexity: ComplexityConfig = ComplexityConfig()
+    rate_limit: RateLimitConfig = RateLimitConfig()
 
 
 class CacheConfig(BaseModel):
@@ -153,7 +161,10 @@ class SimulatorConfig(BaseModel):
 
 class GatewayConfig(BaseModel):
     local_url: str = "http://inference:8081"
+    local_model: str = ""
     remote_url: str = "http://remote-tier:8082"
+    remote_model: str = ""
+    remote_api_key: str = ""
     embed_url: str = "http://embedding:8083"
     rerank_url: str = "http://reranker:8084"
     pricing_file: str = "data/synthetic/pricing.yaml"
@@ -220,6 +231,21 @@ class DBConfig(BaseModel):
 
 class ServicesConfig(BaseModel):
     router_url: str = "http://router:8000"
+    qa_url: str = "http://qa:8001"
+
+
+class ConversationConfig(BaseModel):
+    max_recent_turns: int = 6
+    max_history_tokens: int = 1200
+    max_summary_chars: int = 600
+
+
+class AuthConfig(BaseModel):
+    secret: str = "amypo-offline-rbac-dev-secret"
+    token_ttl_s: int = 43200
+    enforce_admin_rbac: bool = False
+    student_passcode: str = "student123"
+    staff_passcode: str = "staff123"
 
 
 def _yaml_config_source(path: Path) -> dict[str, Any]:
@@ -241,6 +267,8 @@ class Settings(BaseSettings):
     data: DataConfig = DataConfig()
     db: DBConfig = DBConfig()
     services: ServicesConfig = ServicesConfig()
+    conversation: ConversationConfig = ConversationConfig()
+    auth: AuthConfig = AuthConfig()
     strict_contract: bool = False
     version: str = "1.0.0"
 

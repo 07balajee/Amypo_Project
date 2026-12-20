@@ -2,6 +2,8 @@
 is cost-optimised and logged like any other request (CLAUDE.md intro)."""
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -48,6 +50,70 @@ class HttpRouterClient:
             return RouteResult(data["request_id"], data["routed_to"], data.get("response") or "",
                                data["reasoning"])
         except (httpx.HTTPError, ValueError, KeyError) as exc:
+            raise RouterUnavailable(repr(exc)) from exc
+
+    async def route_chat(
+        self,
+        request_id: str,
+        query: str,
+        max_tokens: int,
+        user_scope: str,
+        complexity_hint: str | None = None,
+        conversation_id: str | None = None,
+        authorization: str | None = None,
+    ) -> dict:
+        body: dict = {
+            "request_id": request_id,
+            "query": query,
+            "max_tokens": max_tokens,
+            "user_scope": user_scope,
+        }
+        if complexity_hint:
+            body["complexity_hint"] = complexity_hint
+        if conversation_id:
+            body["conversation_id"] = conversation_id
+        headers = {"Authorization": authorization} if authorization else {}
+        try:
+            resp = await self._client.post(f"{self._url}/api/v1/route", json=body, headers=headers)
+            resp.raise_for_status()
+            return resp.json()
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            raise RouterUnavailable(repr(exc)) from exc
+
+    async def stream_chat(
+        self,
+        request_id: str,
+        query: str,
+        max_tokens: int,
+        user_scope: str,
+        complexity_hint: str | None = None,
+        conversation_id: str | None = None,
+        authorization: str | None = None,
+    ) -> AsyncIterator[dict]:
+        body: dict = {
+            "request_id": request_id,
+            "query": query,
+            "max_tokens": max_tokens,
+            "user_scope": user_scope,
+        }
+        if complexity_hint:
+            body["complexity_hint"] = complexity_hint
+        if conversation_id:
+            body["conversation_id"] = conversation_id
+        headers = {"Authorization": authorization} if authorization else {}
+        try:
+            async with self._client.stream(
+                "POST", f"{self._url}/api/v1/route/stream", json=body, headers=headers
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if not raw:
+                        continue
+                    yield json.loads(raw)
+        except (httpx.HTTPError, ValueError) as exc:
             raise RouterUnavailable(repr(exc)) from exc
 
     async def health(self) -> bool:

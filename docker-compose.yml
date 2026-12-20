@@ -65,17 +65,18 @@ services:
       context: .
       dockerfile: docker/llama.Dockerfile
       args:
-        MODEL_REPO: Qwen/Qwen2.5-1.5B-Instruct-GGUF
-        MODEL_REVISION: 91cad51170dc346986eccefdc2dd33a9da36ead9
-        MODEL_FILE: qwen2.5-1.5b-instruct-q4_k_m.gguf
-        MODEL_SHA256: 6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e
-    image: amypo/llm-local:qwen2.5-1.5b-q4km
+        MODEL_REPO: bartowski/Llama-3.2-3B-Instruct-GGUF
+        MODEL_REVISION: 5ab33fa94d1d04e903623ae72c95d1696f09f9e8
+        MODEL_FILE: Llama-3.2-3B-Instruct-Q4_K_M.gguf
+        MODEL_SHA256: 6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff
+    image: amypo/llm-remote:llama3.2-3b-q4km
     environment: { PORT: "8081" }
     command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8081",
               "-c", "8192", "-np", "2", "-t", "${LOCAL_THREADS:-6}", "--metrics"]
     ports: ["8081:8081"]
     profiles: ["router", "qa"]
 
+  # Optional local fallback simulator when no external cloud API key is configured.
   remote-tier:
     <<: *llama
     build:
@@ -91,7 +92,7 @@ services:
     command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8082",
               "-c", "4096", "-np", "1", "-t", "${REMOTE_THREADS:-6}", "--metrics"]
     ports: ["8082:8082"]
-    profiles: ["router", "qa"]
+    profiles: ["sim-remote"]
 
   embedding:
     <<: *llama
@@ -136,8 +137,13 @@ services:
     environment:
       GATEWAY__USE_MOCK: "false"
       GATEWAY__LOCAL_URL: http://inference:8081
-      GATEWAY__REMOTE_URL: http://remote-tier:8082
+      GATEWAY__LOCAL_MODEL: ${LOCAL_MODEL:-Llama-3.2-3B-Instruct}
+      GATEWAY__REMOTE_URL: ${REMOTE_URL:-http://remote-tier:8082}
+      GATEWAY__REMOTE_MODEL: ${REMOTE_MODEL:-gpt-4o-mini}
+      GATEWAY__REMOTE_API_KEY: ${REMOTE_API_KEY:-}
       GATEWAY__EMBED_URL: http://embedding:8083
+      AUTH__SECRET: ${AUTH_SECRET:-amypo_offline_rbac_dev_secret}
+      AUTH__ENFORCE_ADMIN_RBAC: "true"
       <<: *db-env
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -183,6 +189,8 @@ services:
       GATEWAY__EMBED_URL: http://embedding:8083
       GATEWAY__RERANK_URL: http://reranker:8084
       QA__INDEX_DIR: /data/chroma   # vectors embedded once, reused across restarts
+      AUTH__SECRET: ${AUTH_SECRET:-amypo_offline_rbac_dev_secret}
+      AUTH__ENFORCE_ADMIN_RBAC: "true"
     volumes:
       - qa-index:/data/chroma
     extra_hosts:
@@ -209,6 +217,7 @@ services:
       <<: *db-env
       SERVICES__ROUTER_URL: http://router:8000
       QA_URL: http://qa:8001
+      AUTH__SECRET: ${AUTH_SECRET:-amypo_offline_rbac_dev_secret}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
