@@ -16,6 +16,7 @@ class RouteResult:
     routed_to: str
     response: str
     reasoning: str
+    estimated_cost: float = 0.0
 
 
 class RouterUnavailable(Exception):
@@ -47,8 +48,13 @@ class HttpRouterClient:
             resp = await self._client.post(f"{self._url}/api/v1/route", json=body)
             resp.raise_for_status()
             data = resp.json()
-            return RouteResult(data["request_id"], data["routed_to"], data.get("response") or "",
-                               data["reasoning"])
+            return RouteResult(
+                data["request_id"],
+                data["routed_to"],
+                data.get("response") or "",
+                data["reasoning"],
+                float(data.get("estimated_cost", 0.0) or 0.0),
+            )
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             raise RouterUnavailable(repr(exc)) from exc
 

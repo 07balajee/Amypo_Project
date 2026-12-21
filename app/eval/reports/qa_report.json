@@ -14,8 +14,8 @@
     },
     "knowledge": {
       "total": 31,
-      "correct": 22,
-      "accuracy": 0.7097
+      "correct": 23,
+      "accuracy": 0.7419
     },
     "record": {
       "total": 15,
@@ -29,8 +29,8 @@
     },
     "unanswerable": {
       "total": 13,
-      "correct": 13,
-      "accuracy": 1.0
+      "correct": 12,
+      "accuracy": 0.9231
     }
   },
   "citation_validity": 1.0,
@@ -50,8 +50,8 @@
       "mrr": 0.9194
     },
     "vector_only": {
-      "recall_at_k": 0.9032,
-      "mrr": 0.8253
+      "recall_at_k": 0.9194,
+      "mrr": 0.8306
     }
   }
 }

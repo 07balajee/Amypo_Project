@@ -65,7 +65,7 @@ from app.qa.structured.db_context import gather_db_passages
 from app.qa.structured.eligibility import evaluate_eligibility, run_eligibility_check
 from app.qa.structured.matching import run_match_students
 from app.qa.structured.skill_gap import run_skill_gap
-from app.qa.structured.sql_templates import _company_criteria_lookup, run_record_lookup
+from app.qa.structured.sql_templates import _company_criteria_lookup, run_record_lookup, run_self_identity
 
 SERVICE_VERSION = "1.0.0"
 
@@ -261,7 +261,25 @@ def _chat_unhandleable_message(question: str, cls) -> str | None:
     return None
 
 
-async def _run_ask_core(question: str, user_id: str | None, conversation_id: str | None) -> tuple[AskResponse, int, object]:
+_SELF_IDENTITY_RE = re.compile(
+    r"\b(what(\s+is|'s)\s+my\s+(name|role|user\s*id|account|id)|who\s+am\s+i|"
+    r"am\s+i\s+(a\s+)?(staff|student)|my\s+account(\s+details?)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_self_identity_query(question: str, ent: ExtractedEntities) -> bool:
+    return bool(
+        _SELF_IDENTITY_RE.search(question)
+        and not ent.student_ids
+        and not ent.course_codes
+        and not ent.company_id
+        and not ent.all_students
+        and ent.record_kind in (None, "cgpa")
+    )
+
+
+async def _run_ask_core(question: str, user_id: str | None, conversation_id: str | None) -> tuple[AskResponse, int, object, Trace]:
     start = time.perf_counter()
     conv_lock = app.state.conversations.lock_for(conversation_id) if conversation_id else nullcontext()
     async with conv_lock:
@@ -275,7 +293,13 @@ async def _run_ask_core(question: str, user_id: str | None, conversation_id: str
 
         cls = await app.state.classifier.classify(question, last_ent, last_question=last_q)
 
-        if cls.intent == "out_of_scope":
+        if _is_self_identity_query(cls.rewritten_question, cls.entities):
+            with get_amypo_conn() as conn:
+                u = resolve_user(conn, user_id)
+                res = run_self_identity(conn, u.user_id, u.role, u.student_id)
+            resp = res.response
+            trace = Trace(route_reasoning="Parameterized account identity lookup (no LLM needed).")
+        elif cls.intent == "out_of_scope":
             resp = abstain_response(intent="out_of_scope")
             trace = Trace(abstain_reason="out_of_scope")
         elif cls.intent == "knowledge":
@@ -308,7 +332,7 @@ async def _run_ask_core(question: str, user_id: str | None, conversation_id: str
 
     latency_ms = int((time.perf_counter() - start) * 1000)
     _log_ask(AskRequest(question=question, user_id=user_id, conversation_id=conversation_id), resp, trace, latency_ms)
-    return resp, latency_ms, cls
+    return resp, latency_ms, cls, trace
 
 
 async def _answer_with_db_context(question: str, cls, user_id: str | None) -> tuple[AskResponse, Trace]:
@@ -512,7 +536,7 @@ async def ask(
         if effective_uid is None or user.role == "student":
             effective_uid = user.user_id
     _enforce_rate_limit(request, effective_uid)
-    resp, _, _ = await _run_ask_core(req.question, effective_uid, req.conversation_id)
+    resp, _, _, _ = await _run_ask_core(req.question, effective_uid, req.conversation_id)
     return resp
 
 
@@ -549,8 +573,11 @@ async def chat(
             return await _route_chat_fallback(
                 req, user, authorization, fallback_to_model=True, extra_context=ctx
             )
-        resp, latency_ms, cls = await _run_ask_core(req.message, user.user_id, req.conversation_id)
+        resp, latency_ms, cls, trace = await _run_ask_core(req.message, user.user_id, req.conversation_id)
         if not resp.meta.abstained:
+            reasoning = trace.route_reasoning or (
+                "Parameterized SQL fast-path (no LLM needed)." if resp.meta.path == "sql" else None
+            )
             return ChatResponse(
                 mode="qa",
                 answer=resp.answer,
@@ -559,7 +586,9 @@ async def chat(
                 sources=resp.sources,
                 confidence=resp.confidence,
                 routed_to=resp.meta.routed_to,
+                reasoning=reasoning,
                 latency_ms=latency_ms,
+                estimated_cost=trace.estimated_cost,
                 meta=resp.meta.model_dump(),
             )
         reason_msg = _chat_unhandleable_message(req.message, cls)
@@ -574,7 +603,9 @@ async def chat(
                 sources=[],
                 confidence=0.0,
                 routed_to=resp.meta.routed_to,
+                reasoning=trace.route_reasoning or None,
                 latency_ms=latency_ms,
+                estimated_cost=trace.estimated_cost,
                 meta=meta,
             )
         ctx = _build_chat_company_context(req.message, cls, user=user)
@@ -595,10 +626,34 @@ async def chat_stream(
 
     async def event_stream():
         if req.mode == "qa":
-            resp, latency_ms, cls = await _run_ask_core(req.message, user.user_id, req.conversation_id)
+            ent_fast = extract_entities(
+                req.message, app.state.classifier.companies, app.state.classifier.courses
+            )
+            blocked = _preflight_chat_block(req.message, ent_fast, user)
+            if blocked is not None:
+                b_msg, cannot_handle = blocked
+                if b_msg:
+                    yield f"data: {json.dumps({'delta': b_msg})}\n\n"
+                payload = ChatResponse(
+                    mode="qa",
+                    answer=b_msg,
+                    user_id=user.user_id,
+                    role=user.role,
+                    sources=[],
+                    confidence=0.0 if cannot_handle else 1.0,
+                    routed_to=None,
+                    meta={"path": "sql", "abstained": cannot_handle, **({"cannot_handle": True} if cannot_handle else {})},
+                ).model_dump()
+                yield f"data: {json.dumps({'done': True, **payload})}\n\n"
+                return
+
+            resp, latency_ms, cls, trace = await _run_ask_core(req.message, user.user_id, req.conversation_id)
             if not resp.meta.abstained:
                 if resp.answer:
                     yield f"data: {json.dumps({'delta': resp.answer})}\n\n"
+                reasoning = trace.route_reasoning or (
+                    "Parameterized SQL fast-path (no LLM needed)." if resp.meta.path == "sql" else None
+                )
                 payload = ChatResponse(
                     mode="qa",
                     answer=resp.answer,
@@ -607,7 +662,9 @@ async def chat_stream(
                     sources=resp.sources,
                     confidence=resp.confidence,
                     routed_to=resp.meta.routed_to,
+                    reasoning=reasoning,
                     latency_ms=latency_ms,
+                    estimated_cost=trace.estimated_cost,
                     meta=resp.meta.model_dump(),
                 ).model_dump()
                 yield f"data: {json.dumps({'done': True, **payload})}\n\n"
@@ -626,7 +683,9 @@ async def chat_stream(
                     sources=[],
                     confidence=0.0,
                     routed_to=resp.meta.routed_to,
+                    reasoning=trace.route_reasoning or None,
                     latency_ms=latency_ms,
+                    estimated_cost=trace.estimated_cost,
                     meta=meta,
                 ).model_dump()
                 yield f"data: {json.dumps({'done': True, **payload})}\n\n"

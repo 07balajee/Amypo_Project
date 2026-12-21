@@ -211,15 +211,8 @@ services:
 
   dashboard:
     build:
-      context: .
-      dockerfile: docker/dashboard.Dockerfile
-    environment:
-      <<: *db-env
-      SERVICES__ROUTER_URL: http://router:8000
-      QA_URL: http://qa:8001
-      AUTH__SECRET: ${AUTH_SECRET:-amypo_offline_rbac_dev_secret}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      context: ./frontend
+      dockerfile: Dockerfile
     ports:
       - "8501:8501"
     profiles: ["router", "qa"]

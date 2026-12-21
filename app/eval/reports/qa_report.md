@@ -12,10 +12,10 @@
 |---|---:|---:|---:|
 | access_control | 9 | 9 | 100.0% |
 | eligibility | 11 | 11 | 100.0% |
-| knowledge | 22 | 31 | 71.0% |
+| knowledge | 23 | 31 | 74.2% |
 | record | 15 | 15 | 100.0% |
 | skill_gap | 6 | 6 | 100.0% |
-| unanswerable | 13 | 13 | 100.0% |
+| unanswerable | 12 | 13 | 92.3% |
 
 ## Retrieval Ablations (Knowledge Questions)
 
@@ -23,4 +23,4 @@
 |---|---:|---:|
 | hybrid | 0.968 | 0.890 |
 | bm25_only | 0.968 | 0.919 |
-| vector_only | 0.903 | 0.825 |
+| vector_only | 0.919 | 0.831 |

@@ -85,5 +85,8 @@ def authorize(user: UserContext, intent: Intent, ent: ExtractedEntities) -> Acce
     # Staff querying a single student (must identify which student).
     if ent.student_ids:
         return AccessCheck(True, target_student_id=ent.student_ids[0])
-    return AccessCheck(False, message="Please specify a student ID (e.g. S2023CS041).",
-                       reason="staff query missing target student_id")
+    return AccessCheck(
+        False,
+        message="Please specify a student ID (e.g. S2023CS041) — staff accounts do not have personal student records.",
+        reason="staff query missing target student_id",
+    )

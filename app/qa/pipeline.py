@@ -32,6 +32,7 @@ class Trace:
     retrieval_mode: str = ""
     retrieved: list[str] = field(default_factory=list)
     route_reasoning: str = ""
+    estimated_cost: float = 0.0
     raw_answer: str = ""
     dropped: list[dict] = field(default_factory=list)
     abstain_reason: str = ""
@@ -99,6 +100,7 @@ class KnowledgePipeline:
             return self._extractive(question, passages[0], None, trace, intent=intent)
 
         trace.route_reasoning = routed.reasoning
+        trace.estimated_cost = float(getattr(routed, "estimated_cost", 0.0) or 0.0)
         if routed.routed_to == "offline_fallback":
             return self._extractive(question, passages[0], routed.request_id, trace, intent=intent)
 

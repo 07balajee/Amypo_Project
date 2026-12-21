@@ -36,6 +36,7 @@ def _inprocess_client(tmp_dir: str) -> TestClient:
     os.environ["DB__BACKEND"] = "sqlite"
     os.environ["DB__SQLITE__DIR"] = tmp_dir
     os.environ["GATEWAY__USE_MOCK"] = "true"
+    os.environ["ROUTER__RATE_LIMIT__ENABLED"] = "false"
     get_settings(reload=True)
     conn_module._initialized.clear()
     from app.router.api import app

@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/chatpage.tsx","./src/components/floatingrobot.tsx","./src/components/landingpage.tsx","./src/components/loginview.tsx","./src/components/overviewpage.tsx","./src/components/simulatorpage.tsx","./src/components/themetoggle.tsx"],"version":"5.9.3"}

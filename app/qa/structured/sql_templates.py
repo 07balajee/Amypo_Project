@@ -36,6 +36,43 @@ def _abstain_sql(intent: str) -> AskResponse:
     return r
 
 
+def run_self_identity(
+    conn: DBConn, user_id: str | None, role: str, student_id: str | None
+) -> StructuredResult:
+    """Answer self-identity queries ('what is my name?', 'who am I?') accurately per role."""
+    if role == "staff" and user_id:
+        ans = (
+            f"You are signed in as staff account '{user_id}' (role: staff). "
+            "Staff accounts do not have a personal student record—specify a student ID "
+            "(e.g. S2023CS041) to look up a student."
+        )
+        src = Source(record_id=f"users:{user_id}", snippet=f"user_id={user_id}, role=staff")
+        return StructuredResult(sql_response("record_lookup", ans, [src]))
+    if role == "student" and student_id:
+        row = conn.execute(
+            "SELECT id, name, dept, year FROM students WHERE id = ?", (student_id,)
+        ).fetchone()
+        if row is not None:
+            ans = (
+                f"Your name is {row['name']} (student ID: {row['id']}, role: student, "
+                f"{row['dept']}, Year {row['year']})."
+            )
+            src = Source(
+                record_id=f"students:{row['id']}",
+                snippet=f"{row['id']} {row['name']} ({row['dept']}, Year {row['year']})",
+            )
+            return StructuredResult(sql_response("record_lookup", ans, [src]))
+    return StructuredResult(
+        sql_response(
+            "record_lookup",
+            "Please provide a valid user_id to check your account identity.",
+            [],
+            confidence=1.0,
+        ),
+        "unauthenticated self-identity query",
+    )
+
+
 def run_record_lookup(conn: DBConn, ent: ExtractedEntities, target_student_id: str | None) -> StructuredResult:
     kind = ent.record_kind
 
